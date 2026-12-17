@@ -2,6 +2,8 @@
 
 # Local AI Workbench
 
+[English](README.md) ｜ [简体中文](README_zh.md)
+
 ![Local AI Workbench UI](assets/preview.png)
 
 A local-first personal AI workbench: a Python backend, a single-page web UI, and an optional native desktop shell (pywebview / WebView2). It runs a local GGUF model through `llama.cpp` (with an optional Ollama-compatible slot), keeps long-term memory in plain Markdown/JSONL files, and exposes a tool-calling agent that can read/write local files, run shell commands, browse the web, and drive a browser — with a built-in human-approval gate for risky actions.
@@ -141,7 +143,7 @@ All such files are generated locally at runtime and are listed in `.gitignore`. 
 
 ## License
 
-MIT. The vendored libraries (`highlight.min.js`, `marked.umd.js`) keep their own licenses and copyright notices.
+MIT — see [LICENSE](LICENSE). The vendored libraries (`highlight.min.js`, `marked.umd.js`) keep their own licenses and copyright notices.
 
 ---
 
