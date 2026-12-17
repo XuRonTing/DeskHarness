@@ -1,1 +1,127 @@
-# local-ai-workbench
+# Local AI Workbench
+
+A local-first personal AI workbench: a Python backend, a single-page web UI, and an optional native desktop shell (pywebview / WebView2). It runs a local GGUF model through `llama.cpp` (with an optional Ollama-compatible slot), keeps long-term memory in plain Markdown/JSONL files, and exposes a tool-calling agent that can read/write local files, run shell commands, browse the web, and drive a browser — with a built-in human-approval gate for risky actions.
+
+> Everything runs on your own machine. No account, no cloud API key, and no telemetry are required for the core experience.
+
+---
+
+## Features
+
+- **Local LLM runtime** — load GGUF models directly via `llama-server`, with configurable model slots (switch at runtime via a batch script), GPU offload, and optional multimodal (vision) support through a separate mmproj model.
+- **Tool-calling agent** — file read/write, shell execution, web fetch/search, browser automation, knowledge-graph rendering, and long-term memory updates.
+- **Three-tier authorization** — routine in-workspace edits and read-only commands run directly; destructive or outbound actions (physical delete, process kill, system config change, publishing, payment) require an in-UI approval card; critical-path failures ask the user.
+- **Persistent memory** — a concise English profile, a structured fact ledger, lesson notes, and an on-demand "OS protocol" injected into the system prompt. Conversation snapshots survive refresh and restart.
+- **Web UI** — a warm, minimal, single-page interface with streaming output, a turn timeline, live resource gauges, tool-call capsules, approval cards, and a collapsible side panel.
+- **Native desktop shell** — wraps the web UI in a pywebview window with a real boot-progress bar, single-instance lock, custom icon, and a control bridge that can restart the backend even when the web service is down.
+- **Safety by design** — deterministic command-risk classifier (allowlist for read-only commands, blocklist for destructive verbs/redirects), human-in-the-loop approval, and fail-loud preflight checks in launchers.
+
+---
+
+## Architecture
+
+```
+desktop_app.py        Native desktop shell (pywebview + WebView2), boot progress, singleton lock
+web_server.py         FastAPI server: static UI, REST endpoints, SSE streaming, lifecycle watchdog
+agent_core.py         Agent brain: system prompt, tool registry, memory, authorization, steering
+runtime_manager.py    Model slots, llama-server process management, CUDA/backend config
+local_agent.py        Minimal CLI conversation loop (no web UI)
+browser_tool.py       Playwright-based browser automation
+desktop_tool.py       OS-level desktop control helpers
+terminal_manager.py   Shell command execution with risk classification
+web_tool.py           Web fetch / search helpers
+graphify_tool.py      Knowledge-graph rendering
+index.html            Single-page web UI (no build step)
+highlight.min.js / marked.umd.js / highlight-theme.css   Vendored static libraries
+agent.ico             Application icon
+```
+
+Request flow:
+
+```
+[Desktop shell or browser]
+        |  HTTP / SSE
+        v
+[web_server.py] ----> [agent_core.py] ----> [tools] ----> local FS / shell / web / browser
+        |                    |
+        |                    +----> [memory: agent_profile.md, fact ledger, lessons, OS protocol]
+        +----> [runtime_manager.py] ----> [llama-server (local GGUF)]
+```
+
+---
+
+## Quick start
+
+### Requirements
+
+- Windows (tested on Windows 11) with Python 3.10+ on `PATH`.
+- A local GGUF model. The runtime was developed against `qwen4-35b` and `gemma4-26b` slots, but any compatible GGUF works after you edit the slot config in `runtime_manager.py`.
+- `llama-server` binary placed under `_runtime/llama/llama-server.exe` (not included — download from a `llama.cpp` release).
+- Python packages: `fastapi`, `uvicorn`, `pywebview`, `playwright` (only for browser features), `pillow`, `requests`.
+
+### Configure model paths
+
+The published source replaces machine-specific absolute paths with placeholders. Before first run, set them in `runtime_manager.py` / `agent_core.py`:
+
+| Placeholder in source | Meaning | Example |
+| --- | --- | --- |
+| `AGENT_MODEL_DIR` | Directory holding your GGUF models | `E:/models` or `./models` |
+| `AGENT_HOME` | Workbench installation directory | `.` |
+| `USER_HOME` | Current user home directory | use `Path.home()` |
+| `PYTHON_EXE` | Python interpreter path | `python.exe` |
+
+Edit the `MODEL_SLOTS` dictionary in `runtime_manager.py` so each slot's `model` / `mmproj` points at your own GGUF files.
+
+### Launch
+
+```bat
+:: Web UI only
+python web_server.py
+
+:: Native desktop window
+python desktop_app.py
+
+:: Or double-click start_desktop.bat / 启动工作台-直连版.bat
+```
+
+The server listens on `127.0.0.1:8765` by default. Open `http://127.0.0.1:8765` in a browser, or let the desktop shell open it for you.
+
+Switch the active model slot at runtime:
+
+```bat
+切换模型.bat gemma4
+```
+
+---
+
+## Configuration reference
+
+- **Agent identity / behavior**: the system prompt in `agent_core.py` (injected compact "OS protocol" core + on-demand full file). The companion `agent_os.md` file is intentionally not shipped — the code degrades gracefully to base rules if it is absent.
+- **Memory files** (`agent_profile.md`, `fact_ledger.jsonl`, `lesson notes`, `session_state.json`) are created at runtime and are git-ignored. They contain user-specific data and are deliberately excluded from this repository.
+- **Authorization policy**: the three-tier rules and the deterministic command classifier live in `agent_core.py` / `terminal_manager.py`. Read-only shell commands are allowlisted; any write, delete, process-kill, system-config change, or outbound publish requires an approval card in the UI.
+
+---
+
+## Privacy & data
+
+This repository contains **source code only**. It does not include:
+
+- personal profile / identity documents
+- conversation history or session snapshots
+- fact ledger / vector caches
+- runtime logs
+- model binaries or browser profiles
+
+All such files are generated locally at runtime and are listed in `.gitignore`. If you fork this project, review those files before sharing them — they can contain sensitive personal data.
+
+---
+
+## License
+
+MIT. The vendored libraries (`highlight.min.js`, `marked.umd.js`) keep their own licenses and copyright notices.
+
+---
+
+## Disclaimer
+
+This is a personal, local-first experiment. The agent can execute shell commands and modify files on your machine. Review approval cards carefully, keep risky operations gated, and run it only in an environment you trust.
