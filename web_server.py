@@ -311,9 +311,36 @@ def save_profile_api(req: ProfileRequest):
 
 @app.get("/api/history")
 def get_history():
-    """拉取上次会话的展示记录，供前端刷新/重开后还原聊天气泡。"""
+    """拉取上次会话的展示记录，供前端刷新/重开后还原聊天气泡。
+    pending_action_id：当前真正待拍板卡片的 tool_call_id（权威真值）——
+    前端据此区分『已处理的历史卡片』(禁用防重复) 与『还没点过的待拍板卡片』(保持可点)。"""
     log = session.history()
-    return {"ok": True, "history": log, "count": len(log)}
+    return {"ok": True, "history": log, "count": len(log),
+            "pending_action_id": session.pending_action_id()}
+
+
+@app.get("/api/learned-auth")
+def list_learned_auth():
+    """查看已授权的「命令族免确认」清单（2026-12-17 自我学习功能）。
+    授权必须可回收——这是用户拍板的撤销入口。"""
+    records = _agent_core._load_learned_auth()
+    return {"ok": True, "count": len(records), "records": records}
+
+
+@app.delete("/api/learned-auth")
+def delete_learned_auth(sig: str = "", all: bool = False):
+    """撤销命令族授权：?sig=<签名> 删单条；?all=1 清空全部。"""
+    records = _agent_core._load_learned_auth()
+    if all:
+        removed = len(records)
+        _agent_core._save_learned_auth([])
+        return {"ok": True, "removed": removed, "remaining": 0}
+    before = len(records)
+    kept = [r for r in records if r.get("sig") != sig]
+    if len(kept) == before:
+        return {"ok": False, "error": "未找到该签名", "sig": sig}
+    _agent_core._save_learned_auth(kept)
+    return {"ok": True, "removed": before - len(kept), "remaining": len(kept)}
 
 
 @app.post("/api/steer")

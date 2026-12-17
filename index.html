@@ -660,6 +660,11 @@
       max-height: 220px; overflow: auto;
     }
     .action-cmd::before { content: "$ "; color: var(--jade); font-weight: 700; }
+    /* 2026-12-17 命令作用说明：淡金底提示条，帮用户判断是否放权 */
+    .action-purpose {
+      font-size: 12.5px; line-height: 1.6; color: #7a5c2e; background: var(--gold-soft);
+      border-left: 3px solid var(--gold); border-radius: 3px; padding: 8px 12px; margin: 0 0 12px;
+    }
     .action-options { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
     .option-label {
       display: flex; align-items: center; gap: 8px; background: var(--card);
@@ -683,6 +688,11 @@
       display: inline-flex; align-items: center; gap: 6px;
     }
     .btn-primary:hover { filter: brightness(1.1); }
+    /* 2026-12-17 命令族学习按钮：暖棕描边次级样式，与普通「是」区分——提示这是永久授权决策 */
+    .btn-learn {
+      background: var(--gold-soft); color: var(--seal-d); border: 1px solid var(--gold);
+    }
+    .btn-learn:hover:not(:disabled) { background: var(--gold); color: #fff; filter: none; }
     .btn-stop {
       background: var(--card); color: var(--seal); border: 1px solid var(--line-2);
       padding: 8px 15px; border-radius: 3px; cursor: pointer; font-size: 12.5px; font-weight: 600; white-space: nowrap;
@@ -3427,6 +3437,14 @@
     }
 
     if (action.mode === 'confirm') {
+      // 2026-12-17 命令作用透明：显示后端确定性生成的「目标与作用」，帮用户判断是否放权。
+      // 说明仅作辅助，完整原命令仍在上方 code 块原样展示（防诱导性描述骗授权）。
+      if (action.purpose) {
+        const purpose = document.createElement('div');
+        purpose.className = 'action-purpose';
+        purpose.textContent = action.purpose;
+        card.appendChild(purpose);
+      }
       // 附加说明（可选）：填了就随「是/否」一起进 selected，模型能立刻看到真实意图，
       // 不必等下一轮再解释（例如拒绝时直接写清正确路径）。
       const note = document.createElement('div');
@@ -3455,15 +3473,31 @@
       };
       yesBtn.onclick = () => submitAction(yesBtn, choiceSelected('是'), true);
       noBtn.onclick = () => submitAction(noBtn, choiceSelected('否'), false);
+      // 2026-12-17 命令族自我学习：第三按钮——是 + 以后同类免确认。
+      // 仅当后端判定该命令族可学习(action.learnable，即只读非危险)时显示；
+      // 危险/非只读命令不显示此按钮，从 UI 层杜绝误授权。
+      let learnBtn = null;
+      if (action.learnable) {
+        learnBtn = document.createElement('button');
+        learnBtn.className = 'btn-primary btn-learn';
+        learnBtn.innerHTML = IC.check + '<span>是，且以后同类免确认</span>';
+        learnBtn.title = '记录该命令族签名到授权账本；可随时在设置里撤销。危险命令不会出现此按钮。';
+        learnBtn.onclick = () => {
+          const sel = choiceSelected('是'); sel.push('__LEARN__');
+          submitAction(learnBtn, sel, true);
+        };
+      }
       // 2026-12-17 P0 安全修复：历史恢复的审批卡【永久禁用】。
       // 刷新后按钮重建，若可点 → 重复提交"是"给后端，可能重复执行 publish/delete 等副作用动作。
       if (restored) {
         yesBtn.disabled = true; noBtn.disabled = true; noteInput.disabled = true;
+        if (learnBtn) learnBtn.disabled = true;
         yesBtn.innerHTML = IC.check + '<span>已处理（历史记录）</span>';
         card.classList.add('action-card-restored');
         card.title = '历史审批记录，已处理，不可重复点击';
       }
       btns.appendChild(yesBtn);
+      if (learnBtn) btns.appendChild(learnBtn);
       btns.appendChild(noBtn);
       card.appendChild(btns);
     } else {
@@ -3689,6 +3723,10 @@
       const res = await fetch('/api/history');
       const data = await res.json();
       const log = data.history || [];
+      // 2026-12-17 回归修复：pending_action_id 是权威真值——只用它精准识别
+      // 『用户还没点过的待拍板卡』(保持可点)，其余历史卡一律禁用防重复执行。
+      // 后端未返回该字段(旧版兼容)时保守全部禁用。
+      const pendingId = data.pending_action_id || '';
       if (!log.length) return;
       const chatBox = document.getElementById('chatBox');
       chatBox.innerHTML = '<div class="msg-row bot"><div class="bubble">已恢复上次对话，可继续提问。点「清空对话」可重新开始。</div></div>';
@@ -3705,7 +3743,9 @@
             // appendRestoredBot 在 hasBody=false 时可能不建气泡；确保有成行容器承载卡片。
             const botRows = chatBox.querySelectorAll('.msg-row.bot');
             const hostRow = botRows[botRows.length - 1];
-            appendActionCard(entry.action, entry.tool_logs || [], entry.reasoning || [], hostRow || null, true);
+            // restored=true 仅当这张卡【不是】当前 pending 卡；pending 卡刷新后保持可点。
+            const isPending = pendingId && entry.action && entry.action.tool_call_id === pendingId;
+            appendActionCard(entry.action, entry.tool_logs || [], entry.reasoning || [], hostRow || null, !isPending);
           } else {
             appendRestoredBot(entry);
           }

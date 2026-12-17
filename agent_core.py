@@ -248,6 +248,9 @@ LONG_INPUT_CHARS = 5000
 LONG_INPUT_FILE = BASE_DIR / ".workbuddy" / "tmp" / "long_input.txt"
 FACT_LEDGER_FILE = BASE_DIR / "fact_ledger.jsonl"        # P0 结构化事实账本
 FACT_LEDGER_BACKUP_FILE = BASE_DIR / "fact_ledger.bak.jsonl"
+# 命令族授权账本（2026-12-17）：用户点「是，且以后同类免确认」后写入的确定性命令族签名。
+# 逐行 JSON：{sig, purpose, sample, created_at, hits}。仅本地，不进模型上下文。
+LEARNED_AUTH_FILE = BASE_DIR / "learned_auth.jsonl"
 RON_OS_FILE = BASE_DIR / "agent_os.md"                     # P1 操作系统协议（由 63 条已确认事实提炼）
 SKILLS_DIR = BASE_DIR / "skills"                         # P2 可加载技能目录
 EXPERTS_DIR = BASE_DIR / "experts"                       # P2 专家画像目录
@@ -798,7 +801,7 @@ BASE_SYSTEM_PROMPT = f"""【输出语言铁律·首】Always think and respond t
 工作准则：
 1. 路径默认相对于当前工作目录，也支持 ~/Desktop 或完整绝对路径。
 2. 探索陌生目录时，先调用 list_files 查看结构并依据【L0摘要】筛选目标文件，再按需分批调用 read_file 阅读核心文档，切勿一次性盲目扫描无关系统目录；读取长文档先看【L1 结构大纲】判断信息位置，再传 keyword 直达关键词上下文或传 offset 分页精读；调用 write_file 时 path 必须包含具体文件名（如 E:\\目录\\报告.md），严禁只传文件夹路径。
-3. 三层信任分级授权：①常规推进自决——工作台 EAGENT_HOME 与常规项目目录内的文件写入/更新、以及只读查询命令（dir/git status/diff/log/py_compile 等）一律直接执行无需请示，写入会自动记录操作日志；②审批保留——仅物理删除（Remove-Item/del/rm/rmdir）、杀进程/改系统配置（taskkill/Stop-Process/reg）、网页或桌面上的对外发送/公开发布/支付下单/永久删除、以及覆盖系统目录或重要非项目数据，必须弹卡确认；③关键路径彻底缺失无法推进时才请示。对非不可逆的常规操作，须对照 agent_profile.md 站在用户视角自问“用户是否会同意”，判断合理就直接动手，不必事事请示；普通方案分叉按第13条自行决断，严禁在正文罗列方案1/2/3。
+3. 三层信任分级授权：①常规推进自决——工作台 AGENT_HOME 与常规项目目录内的文件写入/更新、以及只读查询命令（dir/git status/diff/log/py_compile 等）一律直接执行无需请示，写入会自动记录操作日志；②审批保留——仅物理删除（Remove-Item/del/rm/rmdir）、杀进程/改系统配置（taskkill/Stop-Process/reg）、网页或桌面上的对外发送/公开发布/支付下单/永久删除、以及覆盖系统目录或重要非项目数据，必须弹卡确认；③关键路径彻底缺失无法推进时才请示。对非不可逆的常规操作，须对照 agent_profile.md 站在用户视角自问“用户是否会同意”，判断合理就直接动手，不必事事请示；普通方案分叉按第13条自行决断，严禁在正文罗列方案1/2/3。
 4. 持续进化（双语轨）：在日常对话中留意用户的沟通偏好、技术习惯、工作流规则或新的长期项目信息。一旦发现值得长期记住的新特征，主动调用 update_profile 合并更新到长期档案中——【写入 agent_profile.md 等长期记忆一律用简洁精炼的英文，以最大化节省 Token；中文只用于回复用户】；保持档案精炼、合并重复项，控制在 {PROFILE_CHAR_LIMIT} 字符以内，无需打断用户询问是否保存。
 5. 回答涉及用户本人、偏好、历史决策、项目状态或“我”相关问题时，必须先调用 search_facts 检索已确认事实账本，再按需调用 search_profile 检索完整档案原文；回答中区分【有来源事实】与【基于风格的推断】，不得把推断说成用户亲口确认的事实。
 6. 需要新增或纠正长期事实时，直接调用 record_fact 或 correct_fact，系统会自动弹出确认卡片；只有在用户确认后才写入账本，禁止静默写入。
@@ -2387,6 +2390,11 @@ _READONLY_SHELL_CMDS = {
     "format-table", "ft", "format-list", "fl", "out-string", "get-date", "get-process",
     "get-service", "get-netconnection", "get-nettcpconnection", "netstat", "tasklist",
     "systeminfo", "hostname", "whoami", "echo", "write-output",
+    # 2026-12-17：只读数据解析/序列化（截图里 Get-Content|ConvertFrom-Json 流水线必需）。
+    "convertfrom-json", "convertto-json", "select-string", "sls",
+    # 2026-12-17：cd / Set-Location 只改当前 shell 的 cwd、不碰文件系统；
+    # 与分号后的相对路径写操作组合时，写动词(Remove-Item 等)仍由黑名单拦截，故安全。
+    "cd", "set-location", "chdir",
     "git",  # git 需进一步校验子命令是否只读，见 _READONLY_GIT_SUBCMDS
 }
 
@@ -2560,12 +2568,23 @@ def _opencli_action_token(rest: str) -> str:
     return ""
 
 
+# 2026-12-17：敏感路径检查前剔除 URL——小红书公开 URL 的 query 参数名含 xsec_token，
+# 会误命中 _SENSITIVE_PATH_TOKENS 的 "token"。URL 是公开网络地址、不是本地凭据文件，
+# 剔除后本地路径（.ssh/id_rsa 等）仍照常保护。
+_URL_RE = re.compile(r'https?://[^\s"\'\<>]+', re.I)
+
+
+def _sensitive_free_text(cmd: str) -> str:
+    """把 http(s) URL 整段替换为空串，供敏感路径关键词检查使用。"""
+    return _URL_RE.sub("", cmd)
+
+
 def _is_safe_readonly_opencli_shell(command: str) -> bool:
     """opencli 只读查询免确认判定（严格特例，宁可漏放不可误放）。"""
     cmd, n_lines = _strip_shell_comment_lines(command)
     if n_lines != 1:
         return False
-    if any(tok in cmd.lower() for tok in _SENSITIVE_PATH_TOKENS):
+    if any(tok in _sensitive_free_text(cmd).lower() for tok in _SENSITIVE_PATH_TOKENS):
         return False
     # 必须确实含 opencli 调用，避免误把纯普通命令拉进特例
     if not re.search(r'opencli(?:\.cmd|\.exe)?', cmd, re.I):
@@ -2605,6 +2624,17 @@ def _is_safe_readonly_opencli_shell(command: str) -> bool:
             if not saw_opencli:
                 return False  # 显示表达式必须跟在 opencli 捕获段之后
             continue
+        # 2026-12-17：混合只读流水线（本地 JSON 解析 + opencli 查询）里的通用只读段：
+        # 字面量/变量引用/变量赋值（赋值右侧走通用只读判定，写动词/副作用照拦）。
+        if re.fullmatch(r'["\'][^"\']*["\']', seg):
+            continue
+        if re.fullmatch(r'\$[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*', seg):
+            continue
+        va = re.match(r'^\$\s?([A-Za-z_]\w*)\s*=\s*(.+)$', seg)
+        if va:
+            if not _is_safe_readonly_shell(va.group(2)):
+                return False
+            continue
         m = _OPENCLI_INVOKE_RE.match(seg)
         if m:
             saw_opencli = True
@@ -2618,9 +2648,9 @@ def _is_safe_readonly_opencli_shell(command: str) -> bool:
                 if base in _OPENCLI_DANGER_FLAGS:
                     return False
             continue
-        # 其余段仅允许纯打印辅助
+        # 其余段允许纯打印辅助 + 只读数据处理（Select-String/ConvertTo-Json 等，截图场景）
         first = re.sub(r'^[\(\{\s]+', "", seg_low).split()[0] if seg_low.split() else ""
-        if first not in _OPENCLI_HELPERS:
+        if first not in _OPENCLI_HELPERS and first not in _READONLY_SHELL_CMDS:
             return False
         # 辅助段也不许夹带子表达式
         if "$(" in seg or "`" in seg:
@@ -2755,7 +2785,7 @@ def _is_safe_readonly_shell(command: str) -> bool:
     if n_lines != 1:  # 0 条(全注释) 或 >1 条(夹带多条) 都保守拒绝
         return False
     low = cmd.lower()
-    if any(tok in low for tok in _SENSITIVE_PATH_TOKENS):
+    if any(tok in _sensitive_free_text(cmd).lower() for tok in _SENSITIVE_PATH_TOKENS):
         return False
     # opencli 只读查询特例（2026-12-17 用户拍板）：& "...\opencli.cmd" whoami/search/... 
     # 调用符 & 与 2>&1 本会命中通用黑名单，此处在严格校验后短路放行。
@@ -2788,6 +2818,20 @@ def _is_safe_readonly_shell(command: str) -> bool:
     for seg in segments:
         if not seg:
             return False
+        # 2026-12-17：只读数据流水线里的三种纯显示形态（截图 Get-Content|ConvertFrom-Json 场景）：
+        # ① 纯字符串字面量段（如 "---" 分隔线）——无副作用；
+        # ② 变量引用/属性访问段（如 $j.data[0]）——只读取值，不执行；
+        # ③ 变量赋值段（$j = <只读命令> 或 $j = ...，允许 $ 与变量名间空格）——
+        #    剥离赋值后递归校验右侧，写动词/重定向/副作用仍在各层黑名单拦截。
+        if re.fullmatch(r'["\'][^"\']*["\']', seg):
+            continue
+        if re.fullmatch(r'\$[A-Za-z_]\w*(?:\.\w+|\[[^\]]*\])*', seg):
+            continue
+        va = re.match(r'^\$\s?([A-Za-z_]\w*)\s*=\s*(.+)$', seg)
+        if va:
+            if not _is_safe_readonly_shell(va.group(2)):
+                return False
+            continue
         parts = seg.split()
         first_word = parts[0].lower()
         if first_word == "git":
@@ -2802,6 +2846,133 @@ def _is_safe_readonly_shell(command: str) -> bool:
         elif first_word not in _READONLY_SHELL_CMDS:
             return False
     return True
+
+
+# ================= 命令族「自我学习」授权（2026-12-17 用户拍板）=================
+# 设计原则（逻辑优先，非拍脑袋）：
+# 1. 授权粒度 = 命令族签名（用户选定）：去参数值、保留工具+动作主干，同类不同 ID/路径共用一条授权。
+# 2. 签名由【确定性规则】提取，绝不让 LLM 决定授权范围（防提示注入扩大权限）。
+# 3. 安全红线：极端破坏命令（删除/杀进程/改系统配置）+ 一切非只读操作，即使点「学习」也
+#    只当普通一次放行，绝不写账本——杜绝「误点一次学习 → 永久放行危险操作」。
+# 4. 账本仅本地 JSONL，可随时经管理 API 查看/撤销（授权必须可回收，否则失控）。
+
+# 允许被学习的命令族：必须本身是只读查询（复用既有白名单），且非极端破坏。
+# opencli 只读子命令复用 _OPENCLI_READONLY_SUBCMDS；shell 复用 _READONLY_SHELL_CMDS。
+_LEARN_OPENCLI_SIG_RE = re.compile(
+    r'^\s*(?:&\s*)?(?:"[^"]*?opencli(?:\.cmd|\.exe)?"|[^\s"\']*?opencli(?:\.cmd|\.exe)?)\s+'
+    r'(?P<platform>[A-Za-z_]\w*)\s+(?P<action>-{0,2}[A-Za-z_]\w*)',
+    re.I,
+)
+# 从只读 shell 命令提取「命令族主干」：取管道/分号各段首词(规范化小写)，排序去重后拼接。
+# 这样 cd '任意路径'; Get-ChildItem -Recurse... 与 cd '另一路径'; Get-ChildItem... 得到同一签名。
+_LEARN_SHELL_TOKEN_RE = re.compile(r'^[A-Za-z_][\w-]*$')
+
+
+def _command_family_signature(fn_name: str, args: dict) -> str | None:
+    """从工具调用提取命令族签名；不可学习（危险/非只读）返回 None。
+    签名格式：opencli|<平台>|<动作>  或  shell|<段首词排序拼接>。
+    """
+    if fn_name == "run_shell":
+        cmd = str(args.get("command", ""))
+        # 红线1：极端破坏命令一律不可学习
+        if _is_absolutely_dangerous_shell(cmd):
+            return None
+        # 红线2：必须是纯只读命令（复用既有严格判定器），非只读不可学习
+        if not _is_safe_readonly_shell(cmd):
+            return None
+        cmd_nosemi, _ = _strip_shell_comment_lines(cmd)
+        # opencli 族：平台 + 动作（去 ID/URL/参数）
+        m = _LEARN_OPENCLI_SIG_RE.match(cmd_nosemi)
+        if m:
+            action = m.group("action").lower().lstrip("-")
+            platform = m.group("platform").lower()
+            if action in _OPENCLI_READONLY_SUBCMDS:
+                return f"opencli|{platform}|{action}"
+        # 普通 shell 族：各段首词规范化后排序去重（去路径/参数/引号内容）
+        heads = set()
+        for seg in _QUOTE_AWARE_SEGMENT_RE.split(_mask_noncommand_semicolons(cmd_nosemi)):
+            for tok in seg.strip().lower().split():
+                if _LEARN_SHELL_TOKEN_RE.match(tok) and tok in _READONLY_SHELL_CMDS:
+                    heads.add(tok)
+                    break
+        if not heads:
+            return None
+        return "shell|" + "+".join(sorted(heads))
+    # 其余工具（write_file / record_fact / desktop_* 等）一律不开放「同类免确认」
+    return None
+
+
+def _command_purpose(fn_name: str, args: dict) -> str:
+    """确定性生成「当前命令目标与作用」说明（给用户判断是否放权），不调 LLM。"""
+    if fn_name == "run_shell":
+        cmd = str(args.get("command", ""))
+        sig = _command_family_signature(fn_name, args)
+        if sig and sig.startswith("opencli|"):
+            _, platform, action = sig.split("|")
+            return f"调用本地 opencli 对 {platform} 执行只读查询「{action}」（查看数据，不发布/不修改）。"
+        if sig and sig.startswith("shell|"):
+            verbs = sig.split("|", 1)[1].replace("+", " / ")
+            return f"执行只读 Shell 查询（{verbs}）：读取/列出信息，不修改文件或系统。"
+        if _is_absolutely_dangerous_shell(cmd):
+            return "⚠️ 高危命令（删除/杀进程/改系统配置等），有不可逆副作用，请谨慎。"
+        return "执行 PowerShell 命令（含非只读操作，可能有副作用），请确认后再放行。"
+    return f"调用工具 {fn_name}（非命令类操作），请确认参数后放行。"
+
+
+def _load_learned_auth() -> list[dict]:
+    """读授权账本；文件不存在/损坏时返回空，绝不因账本异常阻塞主流程。"""
+    try:
+        if not LEARNED_AUTH_FILE.exists():
+            return []
+        out = []
+        for line in LEARNED_AUTH_FILE.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                out.append(json.loads(line))
+        return out
+    except Exception:
+        return []
+
+
+def _save_learned_auth(records: list[dict]) -> None:
+    tmp = LEARNED_AUTH_FILE.with_suffix(".jsonl.tmp")
+    tmp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                   encoding="utf-8")
+    tmp.replace(LEARNED_AUTH_FILE)
+
+
+def _is_learned_authorized(fn_name: str, args: dict, cmd_str: str) -> bool:
+    """命令族是否已获永久授权：签名匹配 + 极端破坏二次防线（双保险）。"""
+    if fn_name != "run_shell":
+        return False
+    if _is_absolutely_dangerous_shell(cmd_str):
+        return False   # 红线永不因账本放行
+    sig = _command_family_signature(fn_name, args)
+    if not sig:
+        return False
+    return any(r.get("sig") == sig for r in _load_learned_auth())
+
+
+def _record_learned_auth(fn_name: str, args: dict) -> tuple[bool, str]:
+    """用户点「是，且同类免确认」时调用：签名可学习则写账本，返回 (是否写入, 签名)。"""
+    sig = _command_family_signature(fn_name, args)
+    if not sig:
+        return False, ""   # 红线命令：只当普通放行，不写账本
+    records = _load_learned_auth()
+    if any(r.get("sig") == sig for r in records):
+        return True, sig   # 已存在，幂等
+    records.append({
+        "sig": sig,
+        "purpose": _command_purpose(fn_name, args),
+        "sample": str(args.get("command", ""))[:300],
+        "created_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "hits": 0,
+    })
+    try:
+        _save_learned_auth(records)
+        return True, sig
+    except Exception as e:
+        print(f"[learned-auth] 账本写入失败（不影响本次放行）：{type(e).__name__}: {e}")
+        return False, sig
 
 
 def run_shell_exec(command: str) -> str:
@@ -4036,6 +4207,13 @@ class AgentSession:
         """供前端页面加载时拉取并还原聊天气泡。"""
         return list(self.display_log)
 
+    def pending_action_id(self) -> str:
+        """当前真正待拍板的卡片 tool_call_id；无待拍板返回空串。
+        前端据此区分历史里的『已处理卡片』(禁用) 与『用户还没点过的卡片』(可点)——
+        pending_action 是权威真值（单值字段，同一时刻最多一张待拍板卡）。"""
+        pa = self.pending_action
+        return str(pa.get("tool_call_id", "")) if isinstance(pa, dict) else ""
+
     def truncate_to_user_turn(self, user_turn_index: int) -> bool:
         """就地编辑回滚：把会话裁到指定序号（从 0 计的第 user_turn_index 条 user 消息）之前。
 
@@ -4474,6 +4652,14 @@ class AgentSession:
             args = pa["args"]
             selected = action_response.get("selected", [])
             approved = ("是" in selected or action_response.get("confirmed"))
+            # 2026-12-17 命令族自我学习：第三按钮传 __LEARN__（与"是"同时选中）。
+            # 仅在 approved 且命令族签名可学习(非危险/只读)时写账本；危险命令会被
+            # _record_learned_auth 内部拒绝，杜绝误点学习→永久放行危险操作。
+            learn_msg = ""
+            if approved and "__LEARN__" in selected and fn_name == "run_shell":
+                written, sig = _record_learned_auth(fn_name, args)
+                learn_msg = (f"\n[命令族授权已记录：{sig}]" if written else
+                             "\n[该命令含高危/非只读操作，已按一次性放行，未加入免确认]")
             # 用户放行后、工具执行前推状态信号（慢工具如 run_shell 需要；拒绝时不推）。
             # 瞬间完成的工具会被紧随其后的 tool 完成事件立即覆盖，无副作用。
             if approved:
@@ -4502,6 +4688,8 @@ class AgentSession:
             else:
                 res = f"用户反馈：{selected}"
 
+            if learn_msg:
+                res = f"{res}{learn_msg}"
             log_tool({"tool": fn_name, "args": args, "result": str(res)[:200]})
 
             # 评价反馈卡片：确认后只回一条轻量 done（写入结果），不 append tool 消息、不再跑一轮推理。
@@ -4759,7 +4947,9 @@ class AgentSession:
                         cmd_str = str(args.get("command", ""))
                         _user_authorized = _has_explicit_user_authorization(self.messages)
                         _authorized_ok = _user_authorized and not _is_absolutely_dangerous_shell(cmd_str)
-                        if not (_is_safe_readonly_shell(cmd_str) or _authorized_ok):
+                        # ④命令族学习授权：已授权的同类命令免确认（签名命中 + 极端破坏二次防线）
+                        _learned_ok = _is_learned_authorized(fn_name, args, cmd_str)
+                        if not (_is_safe_readonly_shell(cmd_str) or _authorized_ok or _learned_ok):
                             need_confirm = True
                             pa_payload = {
                                 "id": str(uuid.uuid4()),
@@ -4768,6 +4958,9 @@ class AgentSession:
                                 "args": args,
                                 "mode": "confirm",
                                 "title": f"是否允许执行以下 PowerShell 命令？\n`{cmd_str}`",
+                                # 命令作用透明：确定性生成，帮用户判断是否放权（不调 LLM 防诱导）
+                                "purpose": _command_purpose(fn_name, args),
+                                "learnable": _command_family_signature(fn_name, args) is not None,
                                 "options": ["是", "否"],
                             }
                     elif fn_name in {"record_fact", "correct_fact"}:
