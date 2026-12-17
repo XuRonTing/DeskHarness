@@ -32,7 +32,7 @@ LLAMA_EXE = QWEN4_DIR / "llama-server.exe"
 QWEN4_CUDA_DIR = QWEN4_DIR / "cuda_v13"   # qwen4 专属 CUDA（clang18 配套）
 CUDA_DIR = LLAMA_DIR / "cuda_v13"          # 项目 clang22 槽位（gemma4/inkling2）沿用
 # Ollama 后端（2026-12-16）：clang22 llama-server 在本机堆损坏，Qwen4 改走 Ollama 引擎。
-# 用户 21:39 已装 Ollama 0.40.22 到默认 C 盘目录（模型库经 OLLAMA_MODELS 落 E:\Ollama\models）。
+# Ollama 可执行文件探测：当前用户默认安装目录优先，其次系统目录。
 # exe 路径多候选自动探测，不写死——portable(E盘) / 默认安装(C盘) / PATH 都兼容。
 OLLAMA_PORT = 11434
 # Ollama 模型名：实测 `qwen4-35b`（裸连字符）被判 invalid model name，合法格式是 name:tag。
@@ -47,7 +47,7 @@ _OLLAMA_CANDIDATES = (
 OLLAMA_EXE = next((p for p in _OLLAMA_CANDIDATES if p.exists()), _OLLAMA_CANDIDATES[0])
 OLLAMA_DIR = OLLAMA_EXE.parent
 # 模型库目录：优先环境变量 OLLAMA_MODELS，否则用项目内默认目录。
-OLLAMA_MODELS_DIR = Path(os.environ.get("OLLAMA_MODELS", r"E:\Ollama\models"))
+OLLAMA_MODELS_DIR = Path(os.environ.get("OLLAMA_MODELS", r"./ollama_models"))
 
 # ==================== 单主力模型（2026-12-16 全量切换） ====================
 # 主模型：Inkling 2 Mini（Thinking Machines Lab，looped-transformer MoE 26.4B/3.4B 激活）。
@@ -115,8 +115,11 @@ MODEL_SLOTS = {
         # 加载成功则省掉 gemma4 辅助视觉进程；若加载失败（未合并算子），_build_cmd 会回退不挂，
         # agent_core 视觉分流照常兜底。启动日志确认 "loaded multimodal model" 即成功。
         "mmproj": Path(r"AGENT_MODEL_DIR\qwen4-35b-a3b\Qwen4-35B-A3B-mmproj-F16.gguf"),
-        # ctx 32K→16K（KV 显存减半，配合 -ctk/-ctv q8_0 再减半，杜绝 16G 卡冷加载撞墙）。
-        "alias": "qwen4-35b", "ctx": 16384, "n_gpu_layers": 99,
+        # ctx 16K→32K（2026-12-17 用户拍板要大上下文）：
+        # 旧注"32K→16K 杜绝冷加载撞墙"是 n_cpu_moe 优化【之前】的结论——当时 ngl=99 全层进 GPU。
+        # 现状：n_cpu_moe=23 已把前 23 层专家钉内存 + -ctk/-ctv q8_0 KV 减半，冷加载实测余 ~3GB。
+        # 32K 相对 16K 的 KV 增量（q8_0 + GQA 少 kv_head）远小于该余量；若重启 OOM，回退本行到 16384。
+        "alias": "qwen4-35b", "ctx": 32768, "n_gpu_layers": 99,
         # 线程数：实测 8 线程(默认)~30t/s > 16 线程~26t/s（Raptor Lake 16逻辑核=8物理核，
         # 16 线程触发超线程上下文切换反优化），故不覆盖，用 llama.cpp 默认 8。
         "single_slot": True,

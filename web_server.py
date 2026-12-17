@@ -324,7 +324,12 @@ def list_learned_auth():
     """查看已授权的「命令族免确认」清单（2026-12-17 自我学习功能）。
     授权必须可回收——这是用户拍板的撤销入口。"""
     records = _agent_core._load_learned_auth()
-    return {"ok": True, "count": len(records), "records": records}
+    # 附全自动风险分级（确定性规则，来源见 agent_core.auth_risk_level）
+    enriched = []
+    for r in records:
+        level, reason = _agent_core.auth_risk_level(r.get("sig", ""))
+        enriched.append({**r, "risk": level, "risk_reason": reason})
+    return {"ok": True, "count": len(records), "records": enriched}
 
 
 @app.delete("/api/learned-auth")

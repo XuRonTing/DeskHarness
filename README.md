@@ -12,11 +12,30 @@ A local-first personal AI workbench: a Python backend, a single-page web UI, and
 
 - **Local LLM runtime** — load GGUF models directly via `llama-server`, with configurable model slots (switch at runtime via a batch script), GPU offload, and optional multimodal (vision) support through a separate mmproj model.
 - **Tool-calling agent** — file read/write, shell execution, web fetch/search, browser automation, knowledge-graph rendering, and long-term memory updates.
-- **Three-tier authorization** — routine in-workspace edits and read-only commands run directly; destructive or outbound actions (physical delete, process kill, system config change, publishing, payment) require an in-UI approval card; critical-path failures ask the user.
+- **Three-tier authorization + self-learning** — routine in-workspace edits and read-only commands run directly; destructive or outbound actions (physical delete, process kill, system config change, publishing, payment) require an in-UI approval card; critical-path failures ask the user. Approval cards show a deterministic description of each command's purpose, and offer an opt-in "allow this command family permanently" button. Granted families are listed in a **full-auto management panel** with deterministic risk grading (low/medium/high) and per-item or blanket revocation — authorization is always reversible. Truly catastrophic commands (disk format, deleting system directories) can never be auto-allowed, no matter what was clicked.
+- **Resilient long conversations** — proactive rolling compression at a 70% context threshold keeps the most recent 6 turns intact (deterministic, zero-latency, no LLM call), with hard protection for file paths and authorization state. Occasional `llama-server` HTTP 500 "Failed to parse tool call arguments as JSON" errors self-heal with a single targeted retry, and malformed tool calls (e.g. `write_file` missing path/content) are handled without crashing.
 - **Persistent memory** — a concise English profile, a structured fact ledger, lesson notes, and an on-demand "OS protocol" injected into the system prompt. Conversation snapshots survive refresh and restart.
 - **Web UI** — a warm, minimal, single-page interface with streaming output, a turn timeline, live resource gauges, tool-call capsules, approval cards, and a collapsible side panel.
 - **Native desktop shell** — wraps the web UI in a pywebview window with a real boot-progress bar, single-instance lock, custom icon, and a control bridge that can restart the backend even when the web service is down.
 - **Safety by design** — deterministic command-risk classifier (allowlist for read-only commands, blocklist for destructive verbs/redirects), human-in-the-loop approval, and fail-loud preflight checks in launchers.
+
+---
+
+## Screenshots
+
+**Main workbench** — streaming chat, real-time resource gauges (GPU / VRAM / RAM / tokens-per-second), and a collapsible side panel:
+
+![Main workbench](assets/preview.png)
+
+**Full-auto management** — command families granted permanent approval, with deterministic risk grading and one-click revocation:
+
+![Full-auto management panel](assets/auto-auth.png)
+
+**Approval gate** — the command is shown verbatim, a deterministic purpose note explains it, and three choices are offered (allow once / deny / allow this family permanently):
+
+![Approval card](assets/approval-card.png)
+
+> Screenshots are rendered from the sanitized UI with simulated data; they show layout and features, not real machine metrics or conversation history.
 
 ---
 

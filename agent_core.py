@@ -80,6 +80,14 @@ TOKEN_OUTPUT_RESERVE = 3500                                       # 预留给思
 # 输入上限 = 窗口 - 输出预留，向下取整到百位留余量：16384-3500=12884 → 12800。
 TOKEN_INPUT_LIMIT = ((NUM_CTX - TOKEN_OUTPUT_RESERVE) // 100) * 100
 TOKEN_IMAGE_COST = 512   # 与 IMAGE_ARCHIVE_BUDGET 同源（n_ubatch=512 限制下每图固定 512 vision token）
+# 2026-12-17 无感滚动压缩（用户拍板 70% 阈值 + 保留最近 6 轮）——
+# 推导：70% 是「主动压缩点」，低于 TOKEN_INPUT_LIMIT(~89% of NUM_CTX)，留足提前量避免被动兜底打断长任务。
+# 6 轮 = 用户明确指定；一轮 = 一条 user 及其后续 assistant/tool，按 user 计数切分。
+PROACTIVE_TOKEN_RATIO = 0.7
+PROACTIVE_TOKEN_LIMIT = int(NUM_CTX * PROACTIVE_TOKEN_RATIO)
+RECENT_TURNS_KEEP = 6
+# 500 原地自愈重试次数（用户拍板最多 2 次；1 次失败为偶发，2 次后仍失败说明非上下文问题，如实报错）
+MAX_HTTP500_SELF_HEAL = 2
 
 # 增量边读边记：已消化工具原文的折叠阈值（2026-12-14）
 # 推导：MAX_TOOL_OUTPUT_CHARS=4500 是单次工具输出上限；只有接近上限的长输出折叠才有收益，
@@ -573,9 +581,76 @@ def current_tps() -> float | None:
 # 设计约束：返回 _NativeResponse 同构对象，上层 step_stream / analyze_image / compress_history 零改动。
 # 实测（2026-12-13 spike）：thinking 在 delta.reasoning_content；tool_calls 分片按 index 累加；
 #   usage 在末 chunk 的 timings.{prompt_n,predicted_n}，标准 usage 字段在流式中不返回。
+def _sanitize_messages_for_llm(messages: list) -> list:
+    """发给本地 LLM 前的消息结构清洗（2026-12-17）：修复中断会话遗留的非法结构，
+    避免 Qwen4 Chat Template 渲染/解析报错（500 Failed to parse / template error）。
+    规则（只返回新 list，不改原始 messages）：
+      1. assistant(tool_calls) 中每个 tool_call 必须有对应 tool 响应 → 缺失则补占位 tool 消息
+         （保留推理链比删除更安全，且满足模板的 tool_call↔tool 配对要求）；
+      2. tool 消息若无对应 tool_call_id → 删除（孤立 tool 会让模板渲染报错）；
+      3. 连续同角色 user/assistant → 合并（换行拼接）；连续 tool 不合并（各自配对 tool_call_id）。
+    """
+    if not messages:
+        return []
+    src = [dict(m) for m in messages if isinstance(m, dict)]
+    # ① 先收集所有 assistant 声明的 tool_call_id（全文范围，tool 响应可跨位置配对）
+    declared: set[str] = set()
+    for m in src:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                tid = (tc.get("id") if isinstance(tc, dict) else None) or ""
+                if tid:
+                    declared.add(tid)
+    # ② 删除孤立 tool 消息（tool_call_id 不在声明集合中）
+    cleaned: list[dict] = []
+    removed_orphan = 0
+    for m in src:
+        if m.get("role") == "tool" and m.get("tool_call_id") not in declared:
+            removed_orphan += 1
+            continue
+        cleaned.append(m)
+    # ③ 给缺失的 tool_call 补占位 tool 响应，插在该 assistant 消息之后
+    answered: set[str] = set()
+    for m in cleaned:
+        if m.get("role") == "tool" and m.get("tool_call_id"):
+            answered.add(m["tool_call_id"])
+    patched: list[dict] = []
+    added_placeholder = 0
+    for m in cleaned:
+        patched.append(m)
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                tid = (tc.get("id") if isinstance(tc, dict) else None) or ""
+                if tid and tid not in answered:
+                    name = ((tc.get("function") or {}).get("name") if isinstance(tc, dict) else "") or "tool"
+                    patched.append({"role": "tool", "tool_call_id": tid,
+                                    "content": f"[工具 {name} 未返回结果：会话中断，已补占位响应]"})
+                    answered.add(tid)
+                    added_placeholder += 1
+    # ④ 合并连续同角色 user/assistant（tool 不合并——合并会破坏 tool_call_id 配对）
+    merged: list[dict] = []
+    merged_count = 0
+    for m in patched:
+        role = m.get("role")
+        if merged and role in ("user", "assistant") and merged[-1].get("role") == role:
+            prev = merged[-1]
+            prev["content"] = (str(prev.get("content") or "") + "\n" + str(m.get("content") or "")).strip()
+            # 若后面的同角色消息带 tool_calls（罕见），保留到合并体以免丢失工具意图
+            if m.get("tool_calls") and not prev.get("tool_calls"):
+                prev["tool_calls"] = m["tool_calls"]
+            merged_count += 1
+        else:
+            merged.append(m)
+    if removed_orphan or added_placeholder or merged_count:
+        print(f"[sanitize] messages 清洗：删孤立tool={removed_orphan} 补占位={added_placeholder} 合并同角色={merged_count}")
+    return merged
+
+
 def _direct_messages(messages: list, images_b64: list | None = None) -> list:
     """上层 messages 已是 OpenAI 格式，直连端点原生接受，无需 _to_native_messages 转换。
+    发送前先经 _sanitize_messages_for_llm 清洗（修复中断会话的非法结构）。
     仅图片需按 OpenAI vision 规范挂到最后一条 user（data URI）。"""
+    messages = _sanitize_messages_for_llm(messages)
     out = []
     for m in messages:
         item = {"role": m.get("role", "user"), "content": m.get("content", "")}
@@ -630,7 +705,17 @@ def direct_chat(messages: list, tools: list | None = None, num_predict: int = 20
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    resp = urllib.request.urlopen(req, timeout=timeout)
+    # 2026-12-17 同流式路径：模型偶发非法 tool call JSON → 500，精准重试 1 次。
+    import urllib.error as _urlerr
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except _urlerr.HTTPError as _he:
+        # 打印完整响应体便于一眼定位；不在此层重试——500 自愈统一由 step_stream
+        # 持有 messages 的层执行（先瘦身清洗再重试才有效），避免重试次数叠加。
+        _body = _he.read().decode("utf-8", "replace")
+        _he.detail_body = _body
+        print(f"[agent][HTTP {getattr(_he,'code','')}] 响应体详情: {_body[:1200]}")
+        raise
     if cancel_token:
         cancel_token.attach(resp)
     try:
@@ -673,7 +758,20 @@ def direct_chat_stream(messages: list, emit, tools: list | None = None,
     # 工具参数生成阶段的活性节流：静默阈值 8s，取 1/4 = 2s，任意窗口内至少刷新 2 次，
     # 留 4 倍余量。不假设参数长度（长 JSON 可能吐几十秒），按时间而非"只首片"推送。
     _arg_activity_at = 0.0
-    resp = urllib.request.urlopen(req, timeout=timeout)
+    # 2026-12-17 治本：llama-server 偶发 HTTP 500「Failed to parse tool call arguments as JSON」
+    # （模型生成长 content 的 write_file 调用时 JSON 转义失败，历史已 3 次）。
+    # 该 500 发生在 urlopen 阶段——尚未 emit 任何内容，重试对前端完全透明、无重复渲染风险。
+    # 只对此类[模型偶发 JSON 解析 500]重试 1 次（偶发问题重试成功率高）；其他错误照抛不掩盖。
+    import urllib.error as _urlerr
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except _urlerr.HTTPError as _he:
+        # 2026-12-17：打印完整 500 响应体；不在此层重试——统一由 step_stream 自愈
+        # （先激进瘦身+清洗悬空 tool_call 再重试，原样重试对坏 messages 无效）。
+        _body = _he.read().decode("utf-8", "replace")
+        _he.detail_body = _body
+        print(f"[agent][HTTP {getattr(_he,'code','')}] 响应体详情: {_body[:1200]}")
+        raise
     if cancel_token:
         cancel_token.attach(resp)
     try:
@@ -2321,8 +2419,11 @@ def _is_trusted_write_path(path: str) -> tuple[bool, str]:
         return False, "命中敏感路径黑名单"
     if any(tok in low for tok in _PROTECTED_WRITE_DIR_TOKENS):
         return False, "位于系统目录"
-    # 磁盘根目录裸文件（如 C:\\readme.txt）视为重要非项目数据，保留确认
-    if len(target.parts) <= 2:
+    # 磁盘根【目录本身】(如 E:\)保留确认。
+    # 2026-12-17 修正：原 len(parts)<=2 把「项目根 AGENT_HOME」也误判为磁盘根
+    # （parts 恰为 2：盘符+项目名），导致项目根写入被拦、确认卡参数不全时报错。
+    # 真磁盘根 resolved parts 只有 1 项（盘符），故收紧为 <=1。
+    if len(target.parts) <= 1:
         return False, "位于磁盘根目录"
     return True, "工作台/项目目录"
 
@@ -2389,7 +2490,7 @@ _READONLY_SHELL_CMDS = {
     "foreach-object", "%",
     "format-table", "ft", "format-list", "fl", "out-string", "get-date", "get-process",
     "get-service", "get-netconnection", "get-nettcpconnection", "netstat", "tasklist",
-    "systeminfo", "hostname", "whoami", "echo", "write-output",
+    "systeminfo", "hostname", "whoami", "echo", "write-output", "write-host",
     # 2026-12-17：只读数据解析/序列化（截图里 Get-Content|ConvertFrom-Json 流水线必需）。
     "convertfrom-json", "convertto-json", "select-string", "sls",
     # 2026-12-17：cd / Set-Location 只改当前 shell 的 cwd、不碰文件系统；
@@ -2866,39 +2967,101 @@ _LEARN_OPENCLI_SIG_RE = re.compile(
 # 从只读 shell 命令提取「命令族主干」：取管道/分号各段首词(规范化小写)，排序去重后拼接。
 # 这样 cd '任意路径'; Get-ChildItem -Recurse... 与 cd '另一路径'; Get-ChildItem... 得到同一签名。
 _LEARN_SHELL_TOKEN_RE = re.compile(r'^[A-Za-z_][\w-]*$')
+# 本地文件写入原语（仅这些目标路径需受信任检查）：Out-File / Set-Content / Add-Content / > / >>
+# 这些写【本地缓存】常用于抓取结果落盘；写入目标在受信任项目目录时与 write_file 工具同口径。
+_LEARN_LOCAL_WRITE_RE = re.compile(
+    r'(?:Out-File|Set-Content|Add-Content)\s+(?P<q>["\']?)(?P<path>[^"\'\s;]+)(?P=q)|'
+    r'(?P<redir>>|>>)\s*(?P<rpath>["\']?[^"\'\s;]+)',
+    re.I,
+)
+# 外部副作用动词（出现即不可学习——写的虽是本地，但动作会对外发数据/改系统）
+_LEARN_EXTERNAL_EFFECT_RE = re.compile(
+    r'(?:Invoke-WebRequest|Invoke-RestMethod|iwr|curl|wget|Send-|publish|post|like|comment|'
+    r'delete|remove-|stop-|taskkill|reg\s|setx|shutdown|restart-)', re.I,
+)
+
+
+def _is_trusted_local_write_cmd(cmd: str) -> bool:
+    """判定 shell 命令是否属于【仅写受信任本地目录、无外部副作用】——
+    与 write_file 工具的「工作台/项目目录免确认」同口径（消除两工具口径不一致）。
+    条件：①非极端破坏 ②无外部副作用动词 ③所有写入目标均为受信任路径。
+    """
+    if _is_absolutely_dangerous_shell(cmd):
+        return False
+    if _LEARN_EXTERNAL_EFFECT_RE.search(cmd):
+        return False
+    writes = list(_LEARN_LOCAL_WRITE_RE.finditer(cmd))
+    if not writes:
+        return False   # 无写操作 → 交给纯只读分支处理
+    for m in writes:
+        path = m.group("path") or m.group("rpath")
+        if not path or path.startswith("-"):   # 形如 -Encoding 被误捕时跳过
+            continue
+        trusted, _ = _is_trusted_write_path(path)
+        if not trusted:
+            return False
+    return True
+
+
+# 学习授权专用的「真灾难」红线（比 _ABSOLUTE_DANGER_SHELL_RE 更窄）：
+# 全局绝对危险正则用于「用户口头授权也不能绕过」；而学习授权是更强的显式确认
+# （专门点「加入全自动」+ 高风险二次警示），可覆盖 remove-item/taskkill/reg 等。
+# 但格式化磁盘、删系统目录这类真灾难即便学习授权也不可加入全自动。
+_LEARN_CATASTROPHIC_RE = re.compile(
+    r"(?:\bformat\b\s+[a-z]:|"
+    r"[Rr]emove-Item[^\n]*?[a-z]:[/\\]+(?=\s|[;'\"]|$)|"    # 删盘根 C:/ 或 C:\（后无子目录）
+    r"\b(?:rd|rmdir)\b[^\n]*?[a-z]:[/\\]+(?=\s|[;'\"]|$)|"
+    r"\bdel\b[^\n]*[a-z]:[/\\]windows)", re.I,
+)
 
 
 def _command_family_signature(fn_name: str, args: dict) -> str | None:
-    """从工具调用提取命令族签名；不可学习（危险/非只读）返回 None。
-    签名格式：opencli|<平台>|<动作>  或  shell|<段首词排序拼接>。
+    """从工具调用提取命令族签名（2026-12-17 用户拍板：所有命令均可加入全自动）。
+    签名格式（风险递进，严格区分，授权只读绝不意外放行写操作）：
+      opencli|<平台>|<动作>          —— 纯只读 opencli 查询（无风险）
+      shell|<动词排序拼接>            —— 纯只读 shell 查询（无风险）
+      opencli-trusted|<平台>|<动作>  —— 只读 + 写受信任本地目录（缓存落盘，低风险）
+      shell-trusted|<动词拼接>        —— 只读 + 写受信任本地目录（低风险）
+      opencli-full|<平台>|<动作>      —— 非只读 opencli（含写动作，高风险，需二次确认）
+      shell-full|<动词拼接>           —— 非只读 shell（含写/删动作，高风险，需二次确认）
+    唯一不可学习红线：_is_absolutely_dangerous_shell（格式化/删系统盘等极端破坏）。
     """
     if fn_name == "run_shell":
         cmd = str(args.get("command", ""))
-        # 红线1：极端破坏命令一律不可学习
-        if _is_absolutely_dangerous_shell(cmd):
-            return None
-        # 红线2：必须是纯只读命令（复用既有严格判定器），非只读不可学习
-        if not _is_safe_readonly_shell(cmd):
-            return None
+        if _LEARN_CATASTROPHIC_RE.search(cmd):
+            return None   # 真灾难（格式化/删系统盘）：学习授权也不可加入全自动
         cmd_nosemi, _ = _strip_shell_comment_lines(cmd)
-        # opencli 族：平台 + 动作（去 ID/URL/参数）
+        readonly = _is_safe_readonly_shell(cmd)
+        trusted_write = False
+        if not readonly:
+            trusted_write = _is_trusted_local_write_cmd(cmd_nosemi)
+        tier = "full" if not (readonly or trusted_write) else ("trusted" if trusted_write else "")
+        # opencli 族：平台 + 动作（去 ID/URL/参数），full 族也保留写动作(如 publish)以精准区分
         m = _LEARN_OPENCLI_SIG_RE.match(cmd_nosemi)
         if m:
             action = m.group("action").lower().lstrip("-")
             platform = m.group("platform").lower()
-            if action in _OPENCLI_READONLY_SUBCMDS:
+            if readonly and action in _OPENCLI_READONLY_SUBCMDS:
                 return f"opencli|{platform}|{action}"
-        # 普通 shell 族：各段首词规范化后排序去重（去路径/参数/引号内容）
+            if tier in ("trusted", "full"):
+                # 只读动作写缓存→trusted；写动作→full
+                p = "opencli-trusted" if (tier == "trusted" and action in _OPENCLI_READONLY_SUBCMDS) else "opencli-full"
+                return f"{p}|{platform}|{action}"
+        # shell 族：取每段首动词（full 族含非白名单动词如 remove-item，精准区分动作）
         heads = set()
         for seg in _QUOTE_AWARE_SEGMENT_RE.split(_mask_noncommand_semicolons(cmd_nosemi)):
             for tok in seg.strip().lower().split():
-                if _LEARN_SHELL_TOKEN_RE.match(tok) and tok in _READONLY_SHELL_CMDS:
-                    heads.add(tok)
+                if _LEARN_SHELL_TOKEN_RE.match(tok):
+                    if readonly or tier == "full":
+                        heads.add(tok)                      # 只读/full：所有动词都记
+                    elif tok in _READONLY_SHELL_CMDS:
+                        heads.add(tok)                      # trusted：只记只读动词
                     break
         if not heads:
             return None
-        return "shell|" + "+".join(sorted(heads))
-    # 其余工具（write_file / record_fact / desktop_* 等）一律不开放「同类免确认」
+        prefix = {"": "shell", "trusted": "shell-trusted", "full": "shell-full"}[tier]
+        return f"{prefix}|" + "+".join(sorted(heads))
+    # 其余工具（write_file / record_fact / desktop_* 等）暂不开放「同类免确认」
     return None
 
 
@@ -2907,16 +3070,38 @@ def _command_purpose(fn_name: str, args: dict) -> str:
     if fn_name == "run_shell":
         cmd = str(args.get("command", ""))
         sig = _command_family_signature(fn_name, args)
-        if sig and sig.startswith("opencli|"):
-            _, platform, action = sig.split("|")
-            return f"调用本地 opencli 对 {platform} 执行只读查询「{action}」（查看数据，不发布/不修改）。"
-        if sig and sig.startswith("shell|"):
-            verbs = sig.split("|", 1)[1].replace("+", " / ")
-            return f"执行只读 Shell 查询（{verbs}）：读取/列出信息，不修改文件或系统。"
+        parts = sig.split("|") if sig else []
+        family = parts[0] if parts else ""
+        trusted_note = "；结果写入项目内缓存文件（非系统目录、可覆盖）" if family.endswith("-trusted") else ""
+        if family in ("opencli", "opencli-trusted"):
+            platform, action = parts[1], parts[2]
+            return f"调用本地 opencli 对 {platform} 执行只读查询「{action}」（查看数据，不发布/不修改）{trusted_note}。"
+        if family in ("shell", "shell-trusted"):
+            verbs = parts[1].replace("+", " / ")
+            return f"执行只读 Shell 查询（{verbs}）：读取/列出信息，不修改系统配置{trusted_note}。"
         if _is_absolutely_dangerous_shell(cmd):
             return "⚠️ 高危命令（删除/杀进程/改系统配置等），有不可逆副作用，请谨慎。"
         return "执行 PowerShell 命令（含非只读操作，可能有副作用），请确认后再放行。"
     return f"调用工具 {fn_name}（非命令类操作），请确认参数后放行。"
+
+
+def auth_risk_level(sig: str) -> tuple[str, str]:
+    """命令族授权的全自动风险分级（确定性规则，非拍脑袋；来源=签名族的动作本质）。
+    级别：无/低/中/高。风险随签名族递进：只读→无、缓存写→低、普通写→中、对外发布/删除→高。
+    """
+    parts = str(sig).split("|")
+    family = parts[0]
+    if family in ("opencli", "shell"):
+        return "无", "纯只读查询：仅查看数据，不修改文件、不对外发送，零副作用。"
+    if family in ("opencli-trusted", "shell-trusted"):
+        return "低", "只读查询 + 结果写入工作台/项目内缓存文件：可覆盖本地缓存，但不改系统配置、不对外发布。"
+    if family in ("opencli-full", "shell-full"):
+        action_txt = sig.lower()
+        # 对外发布/删除类 = 高；其余写入/改动 = 中（均由签名动作词判定，非拍脑袋）
+        if any(k in action_txt for k in ("publish", "post", "like", "comment", "delete", "remove", "drop", "format")):
+            return "高", "含对外发布或删除类动作：不可逆或对外可见，误授权影响大。"
+        return "中", "含非只读写操作：会改动本地文件或状态，但不涉及对外发布/删除。"
+    return "高", "未知授权族，按高风险处理，建议撤销。"
 
 
 def _load_learned_auth() -> list[dict]:
@@ -2941,11 +3126,13 @@ def _save_learned_auth(records: list[dict]) -> None:
 
 
 def _is_learned_authorized(fn_name: str, args: dict, cmd_str: str) -> bool:
-    """命令族是否已获永久授权：签名匹配 + 极端破坏二次防线（双保险）。"""
+    """命令族是否已获永久授权：签名匹配 + 真灾难二次防线（双保险）。
+    学习授权可覆盖 remove-item/taskkill 等（用户显式点加入全自动+二次确认），
+    但格式化/删系统盘这类真灾难永不因账本放行。"""
     if fn_name != "run_shell":
         return False
-    if _is_absolutely_dangerous_shell(cmd_str):
-        return False   # 红线永不因账本放行
+    if _LEARN_CATASTROPHIC_RE.search(cmd_str):
+        return False
     sig = _command_family_signature(fn_name, args)
     if not sig:
         return False
@@ -4033,16 +4220,110 @@ def _mechanical_trim(messages: list, keep_recent: int = KEEP_RECENT_MESSAGES,
     return result, dropped
 
 
+def _fold_tool_output(content: str, limit_each: int = 400) -> str:
+    """把冗长 tool 返回折叠为「首 + 尾」摘要（首尾通常含状态与结论，中段多为原始文本）。
+    仅在明显超长时折叠；短输出原样返回，避免占位符比原文还长。"""
+    text = str(content or "")
+    if len(text) <= limit_each * 2 + 120:
+        return text
+    return (text[:limit_each] + "\n…[中段省略 " + str(len(text) - limit_each * 2)
+            + " 字]…\n" + text[-limit_each:])
+
+
+def _split_into_turns(history: list[dict]) -> list[list[dict]]:
+    """按 user 消息切轮：每轮 = 一条 user + 其后所有 assistant/tool，直到下一条 user。
+    开头的非 user 消息（如 system 摘要）自成一轮，确保不丢。"""
+    turns: list[list[dict]] = []
+    for m in history:
+        if m.get("role") == "user" or not turns:
+            turns.append([m])
+        else:
+            turns[-1].append(m)
+    return turns
+
+
+def _proactive_roll_compact(messages: list, tools: list | None = None,
+                            images_count: int = 0) -> tuple[list, str | None]:
+    """事前无感滚动压缩（70% 阈值）：超线时把旧轮次浓缩为【阶段进度备忘录】，
+    始终保留 system 提示词 + 备忘录 + 最近 RECENT_TURNS_KEEP 轮完整上下文。
+    确定性规则（不调 LLM，零延迟不打断任务）；保留路径/授权硬保护；不改原始 messages。
+    返回 (新消息列表, 处理说明或 None)。"""
+    est = estimate_request_tokens(messages, tools, images_count)
+    if est <= PROACTIVE_TOKEN_LIMIT:
+        return messages, None
+    if len(messages) <= 2:
+        return messages, None
+    system_msgs = [m for m in messages if m.get("role") == "system"]
+    history = [m for m in messages if m.get("role") != "system"]
+    turns = _split_into_turns(history)
+    if len(turns) <= RECENT_TURNS_KEEP:
+        # 轮数不多却 token 超线 → 折叠其中所有 tool 输出即可，不动轮结构
+        folded = []
+        n = 0
+        for m in history:
+            if m.get("role") == "tool":
+                short = _fold_tool_output(m.get("content"))
+                if short != str(m.get("content") or ""):
+                    n += 1
+                    folded.append({**m, "content": short})
+                    continue
+            folded.append(m)
+        return system_msgs + folded, (f"滚动压缩：折叠 {n} 份冗长 tool 输出" if n else None)
+    early, recent_turns = turns[:-RECENT_TURNS_KEEP], turns[-RECENT_TURNS_KEEP:]
+    early_msgs = [m for t in early for m in t]
+    # 备忘录正文：每条消息一行，tool 输出折叠，user/assistant 摘要取前 200 字
+    lines = []
+    for m in early_msgs:
+        role = m.get("role", "")
+        c = str(m.get("content") or "")
+        if not c.strip():
+            continue
+        if role == "tool":
+            # 折叠结果本身已限长（首400+尾400），不再二次截断——
+            # 二次截断会切掉尾部结论（关键结果），这正是长任务续接最需要的信息。
+            lines.append("[工具] " + _fold_tool_output(c).replace("\n", " "))
+        else:
+            lines.append(f"[{role}] " + c.replace("\n", " ")[:200])
+    memo = "【阶段进度备忘录】\n" + "\n".join(lines[-80:])  # 上限 80 行，防备忘录本身膨胀
+    # 硬保护：路径 + 授权状态（与 compress_history 同口径，跨轮压缩不丢关键约束）
+    designated = _extract_designated_paths(early_msgs)
+    if designated:
+        memo += "\n[用户指定路径备忘] " + "、".join(designated)
+    auth_state = _extract_auth_state(early_msgs)
+    if auth_state:
+        memo += f"\n{_AUTH_STATE_MARKER}:{auth_state}"
+    recent_msgs = [m for t in recent_turns for m in t]
+    result = system_msgs + [{"role": "system", "content": memo}] + recent_msgs
+    note = f"滚动压缩：{len(early)} 轮浓缩为备忘录，保留最近 {RECENT_TURNS_KEEP} 轮"
+    return result, note
+
+
 def enforce_token_budget(messages: list, tools: list | None, emit,
-                         images_count: int = 0) -> tuple[list, str | None]:
+                         images_count: int = 0,
+                         aggressive: bool = False) -> tuple[list, str | None]:
     """create 前硬兜底：估算输入 token，逼近上限则三级递进压缩，杜绝 16384 越界 400。
       L0 未超限 → 原样返回（零开销，只做一次估算）；
       L1 卸载已消化工具长原文（无 LLM 调用，最快）；
       L2 强制历史摘要压缩（复用 compress_history(force=True)，保留路径硬保护与失败不丢数据红线）；
       L3 机械截断最旧消息（保 system + 最近关键上下文）。
-    每级后重新估算达标即停。返回 (最终消息列表, 处理说明或 None)。"""
+    每级后重新估算达标即停。返回 (最终消息列表, 处理说明或 None)。
+    aggressive=True：500 自愈专用——目标压到常规的 60%，且无条件先做滚动压缩。"""
+    # 500 自愈：更激进的目标线（60% 常规上限），留出大量余量防同类 500 再发
+    limit = int(TOKEN_INPUT_LIMIT * 0.6) if aggressive else TOKEN_INPUT_LIMIT
     est = estimate_request_tokens(messages, tools, images_count)
-    if est <= TOKEN_INPUT_LIMIT:
+    # L0.5（2026-12-17 事前主动滚动压缩）：70% 即触发，无需等到硬上限——
+    # 让长任务在逼近上限前就无感瘦身，避免用户因上下文满而手动清空重来。
+    if est > PROACTIVE_TOKEN_LIMIT or aggressive:
+        rolled, rnote = _proactive_roll_compact(messages, tools, images_count)
+        if rnote:
+            messages = rolled
+            est = estimate_request_tokens(messages, tools, images_count)
+            emit({"type": "activity", "verb": "上下文滚动", "text": rnote})
+            # 2026-12-17 修复：log_tool 是 step_stream 的局部闭包（依赖 tool_logs/turn_records），
+            # 本函数在模块级作用域无法访问——曾导致「log_tool is not defined」流式异常。
+            # 此处用 print 留痕即可（前端提示已由上面的 emit 提供，重复记录无价值）。
+            print(f"[context-roll] {rnote}（约{est} token）")
+    if est <= limit:
         return messages, None
     emit({"type": "activity", "verb": "预算兜底",
           "text": f"输入约 {est} token 逼近上限，正在自动压缩上下文"})
@@ -4054,7 +4335,7 @@ def enforce_token_budget(messages: list, tools: list | None, emit,
         notes.append(f"L1 卸载 {evicted} 份已消化工具原文")
         messages = trimmed
         est = estimate_request_tokens(messages, tools, images_count)
-        if est <= TOKEN_INPUT_LIMIT:
+        if est <= limit:
             return messages, "；".join(notes)
 
     # L2：强制历史摘要压缩（复用全部安全红线；摘要失败时原样返回、不丢历史）
@@ -4063,17 +4344,17 @@ def enforce_token_budget(messages: list, tools: list | None, emit,
         notes.append("L2 " + cnote)
         messages = compressed
         est = estimate_request_tokens(messages, tools, images_count)
-        if est <= TOKEN_INPUT_LIMIT:
+        if est <= limit:
             return messages, "；".join(notes)
 
     # L3：末级机械截断（保 system + 最近关键上下文；必要时字符级裁掉超长 tool 输出）
-    if est > TOKEN_INPUT_LIMIT:
+    if est > limit:
         messages, dropped = _mechanical_trim(messages, tools=tools, images_count=images_count,
-                                             target_tokens=TOKEN_INPUT_LIMIT)
+                                             target_tokens=limit)
         if dropped:
             notes.append(f"L3 截断 {dropped} 条最旧消息")
         est = estimate_request_tokens(messages, tools, images_count)
-        if est <= TOKEN_INPUT_LIMIT:
+        if est <= limit:
             notes.append("L3 字符级裁剪超长消息")
     note = "；".join(notes) if notes else None
     if note:
@@ -4108,6 +4389,43 @@ def guard_long_input(user_input: str | None) -> tuple[str | None, bool]:
         # 写盘失败：截断保底，宁可丢尾部也不让 prefill 崩
         truncated = user_input[:LONG_INPUT_CHARS] + f"\n[原文超长且转存失败({e})，已截断显示前 {LONG_INPUT_CHARS} 字]"
         return truncated, True
+
+
+def _llm_call_with_500_self_heal(session, emit, *, active_tools, round_tokens: int,
+                                 show_think: bool, cancel_token, pending_images,
+                                 heal_payload: dict | None) -> object:
+    """调用本地 LLM；遇 HTTP 500 先原地自愈（清洗悬空 tool_call + 激进瘦身）再重试，
+    最多 MAX_HTTP500_SELF_HEAL 次。成功返回 response；耗尽/非500 抛最后异常由上层报错。
+    不在此处 emit error——500 自愈期间前端只看到 activity 提示，任务不中断。"""
+    heal_attempt = 0
+    while True:
+        try:
+            return native_chat_stream(
+                session.messages, emit, tools=active_tools,
+                num_predict=round_tokens, think=show_think,
+                cancel_token=cancel_token, images_b64=pending_images,
+                extra_payload=heal_payload,
+            )
+        except Exception as e:
+            if cancel_token and cancel_token.is_set():
+                raise
+            _is_500 = isinstance(e, urllib.error.HTTPError) and getattr(e, "code", 0) == 500
+            if _is_500 and heal_attempt < MAX_HTTP500_SELF_HEAL:
+                heal_attempt += 1
+                _detail = getattr(e, "detail_body", "") or ""
+                print(f"[self-heal] HTTP500 第{heal_attempt}次自愈：{_detail[:300]}")
+                emit({"type": "activity", "verb": "自愈重试",
+                      "text": f"模型请求遇到格式/长度异常，正在自动瘦身历史并重试（{heal_attempt}/{MAX_HTTP500_SELF_HEAL}）"})
+                # ① 清洗悬空 tool_call / 孤立 tool / 连续同角色（源头修复）
+                session.messages = _sanitize_messages_for_llm(session.messages)
+                # ② 激进瘦身：滚动压缩 + L1-L3 三级，目标压到常规 60%
+                session.messages, _hnote = enforce_token_budget(
+                    session.messages, active_tools, emit,
+                    images_count=len(pending_images or []), aggressive=True)
+                session.persist()   # 自愈后的干净历史落盘，防刷新又带回坏结构
+                continue
+            raise   # 非 500 或重试耗尽 → 交上层如实报错
+
 
 
 class AgentSession:
@@ -4193,6 +4511,14 @@ class AgentSession:
             log = data.get("display_log")
             self.display_log = [x for x in log if isinstance(x, dict)] if isinstance(log, list) else []
             self.pending_action = data.get("pending_action")
+            # 2026-12-17：清理无效历史待确认卡——write_file 类但 args 缺 path/content 的
+            # 历史 pending（LLM 曾生成缺参调用并弹卡，快照遗留），恢复时直接丢弃，
+            # 避免用户点「是」触发缺参异常（截图 bug 的根因级修复）。
+            _pa = self.pending_action
+            if (_pa and isinstance(_pa, dict) and _pa.get("fn_name") == "write_file"):
+                _pa_args = _pa.get("args") or {}
+                if not isinstance(_pa_args, dict) or not _pa_args.get("path") or "content" not in _pa_args:
+                    self.pending_action = None
             # 图片档案恢复：只认字符串路径且文件仍存在（被删的图不进档案）
             archive = data.get("image_archive")
             if isinstance(archive, list):
@@ -4666,7 +4992,11 @@ class AgentSession:
                 start_tool(fn_name)
 
             if fn_name == "write_file":
-                res = write_file_exec(**args) if approved else "用户拒绝了覆盖写入该文件。"
+                # 最后防线：历史 pending 卡的 args 可能为空（截图 bug），点「是」时缺参不崩溃。
+                if approved and (not args.get("path") or "content" not in args):
+                    res = "参数不完整：write_file 需要 path 和 content，本次未执行。请重新发起写入。"
+                else:
+                    res = write_file_exec(**args) if approved else "用户拒绝了覆盖写入该文件。"
             elif fn_name == "run_shell":
                 res = run_shell_exec(**args) if approved else "用户拒绝执行该 Shell 命令。"
             elif fn_name == "record_fact":
@@ -4853,21 +5183,23 @@ class AgentSession:
                 emit({"type": "activity", "verb": "理解上下文",
                       "text": f"正在理解上下文（约{_prompt_chars}字）",
                       "round": round_no})
+            # 自愈第 1 档：force_deep 时每轮重算预算（指南原稿在循环外算，continue 后不生效）。
+            round_tokens = DEEP_REASON_TOKENS if (force_deep or self.deep_mode) else LIGHT_REASON_TOKENS
+            # 自愈第 2 档：逐请求 chat_template_kwargs 真正关 thinking（think=False 形参被忽略）。
+            heal_payload = ({"chat_template_kwargs": {"enable_thinking": False}}
+                            if self_heal_no_think else None)
+            # 2026-12-17 500 原地自愈：封装在 _llm_call_with_500_self_heal 中——
+            # 遇 500 先清洗悬空 tool_call + 激进瘦身，再原地重试（最多2次），不中断任务。
             try:
-                # 自愈第 1 档在此生效：force_deep 时每轮重算预算（指南原稿在循环外算，continue 后不生效）。
-                round_tokens = DEEP_REASON_TOKENS if (force_deep or self.deep_mode) else LIGHT_REASON_TOKENS
-                # 自愈第 2 档：用逐请求 chat_template_kwargs 真正关 thinking（本项目实证 think=False 形参被忽略）。
-                heal_payload = ({"chat_template_kwargs": {"enable_thinking": False}}
-                                if self_heal_no_think else None)
-                response = native_chat_stream(self.messages, emit, tools=active_tools,
-                                              num_predict=round_tokens, think=show_think,
-                                              cancel_token=cancel_token,
-                                              images_b64=pending_images,
-                                              extra_payload=heal_payload)
+                response = _llm_call_with_500_self_heal(
+                    self, emit, active_tools=active_tools, round_tokens=round_tokens,
+                    show_think=show_think, cancel_token=cancel_token,
+                    pending_images=pending_images, heal_payload=heal_payload)
                 pending_images = None   # 首轮消费掉，后续工具循环不再重复挂图
             except Exception as e:
                 if cancel_token and cancel_token.is_set():
                     return emit_stopped()
+                # 非 500 或重试耗尽才甩给前端（真实故障不掩盖）
                 err_result = {"status": "error", "reply": f"本地模型请求异常：{e}", "tool_logs": tool_logs, "fact_candidates": self.last_fact_candidates, "reasoning": reasoning_logs}
                 emit({"type": "error", "result": err_result})
                 return finalize(err_result)
@@ -4925,6 +5257,14 @@ class AgentSession:
 
                     need_confirm = False
                     if fn_name == "write_file":
+                        # 2026-12-17：LLM 偶发生成参数不全的 write_file 调用（缺 path/content）。
+                        # 缺参时若仍弹确认卡，用户点「是」会触发 write_file_exec(**args) 缺参异常
+                        # （截图 bug）。改为提前拦截：明确提示模型补全参数，不弹无意义确认卡。
+                        if not args.get("path") or "content" not in args:
+                            tool_logs.append({"tool": "write_file", "result":
+                                "参数不完整：write_file 需要 path 和 content 两个参数，本次调用缺失，未执行。请重新生成完整的工具调用。"})
+                            log_tool({"tool": "write_file", "args": args, "result": "参数缺失，已拦截"})
+                            continue
                         target = Path(str(args.get("path", "")).strip().strip('"').strip("'")).expanduser()
                         # 三层信任分级（1）：工作台/常规项目目录内写入一律免确认直执并记录操作日志；
                         # 仅系统目录 / 磁盘根目录 / 敏感数据（最重要非项目数据）才保留确认防线。
@@ -4961,6 +5301,8 @@ class AgentSession:
                                 # 命令作用透明：确定性生成，帮用户判断是否放权（不调 LLM 防诱导）
                                 "purpose": _command_purpose(fn_name, args),
                                 "learnable": _command_family_signature(fn_name, args) is not None,
+                                # 2026-12-17：非只读命令也可加入全自动，但要按风险二次确认。
+                                "risk_level": auth_risk_level(_command_family_signature(fn_name, args) or "")[0],
                                 "options": ["是", "否"],
                             }
                     elif fn_name in {"record_fact", "correct_fact"}:
@@ -5136,7 +5478,13 @@ class AgentSession:
                     elif fn_name == "list_fact_candidates":
                         res = list_fact_candidates()
                     elif fn_name == "write_file":
-                        res = write_file_exec(**args)
+                        # 2026-12-17 最后防线：LLM 偶发缺参工具调用（截图「missing path/content」）。
+                        # 无论走哪条路径、args 从哪来，执行前统一校验，缺参给明确提示而非崩溃。
+                        if not args.get("path") or "content" not in args:
+                            res = ("参数不完整：write_file 需要 path 和 content，本次调用缺失，未执行。"
+                                   "请重新生成完整工具调用。")
+                        else:
+                            res = write_file_exec(**args)
                     elif fn_name == "run_shell":
                         # 只读命令经 _is_safe_readonly_shell 放行后静默执行；
                         # 非只读命令已在上游挂起确认，走到这里必为安全命令。

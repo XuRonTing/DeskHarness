@@ -927,6 +927,40 @@
       font-family: var(--mono); font-size: 11.5px; line-height: 1.6; color: var(--ink-2);
     }
     .log-scroll .side-tip { color: var(--ink-3); }
+    /* ---- 全自动管理：已授权命令族清单 ---- */
+    .auto-intro {
+      font-size: 11.5px; line-height: 1.6; color: var(--ink-3); padding: 10px 12px 4px;
+    }
+    .auto-scroll {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 14px;
+      background: var(--paper-2); border-top: 1px solid var(--line);
+    }
+    .auto-rule {
+      background: var(--card); border: 1px solid var(--line-2); border-left: 3px solid var(--jade);
+      border-radius: 4px; padding: 10px 12px; margin-bottom: 10px;
+    }
+    .auto-rule-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .auto-risk {
+      flex: none; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 3px;
+      border: 1px solid var(--line-2);
+    }
+    .auto-risk.risk-none { color: var(--jade); background: var(--jade-soft); }
+    .auto-risk.risk-low { color: #7a5c2e; background: var(--gold-soft); }
+    .auto-risk.risk-mid { color: var(--gold); background: var(--gold-soft); }
+    .auto-risk.risk-high { color: var(--seal); background: var(--seal-soft); }
+    .auto-sig {
+      font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+      overflow-wrap: anywhere; flex: 1; min-width: 0;
+    }
+    .auto-desc { font-size: 11.5px; line-height: 1.6; color: var(--ink-2); margin: 4px 0; }
+    .auto-meta { font-size: 10.5px; color: var(--ink-3); margin-bottom: 8px; }
+    .auto-ban {
+      font-size: 11px; padding: 3px 10px; border-radius: 3px; cursor: pointer;
+      border: 1px solid var(--line-2); background: var(--card); color: var(--seal);
+      font-family: var(--sans);
+    }
+    .auto-ban:hover { border-color: var(--seal); background: var(--seal-soft); }
+    .auto-empty { color: var(--ink-3); font-size: 12px; padding: 20px 8px; text-align: center; }
     .jump-latest {
       display: none; position: absolute; right: 20px; bottom: 18px;
       padding: 6px 12px; font-size: 11.5px; font-family: var(--serif); font-weight: 700;
@@ -1241,6 +1275,7 @@
     <div class="side-tabs">
       <div class="side-tab active" id="tabCapability" onclick="switchSideTab('capability')">能力</div>
       <div class="side-tab" id="tabLogs" onclick="switchSideTab('logs')">运行日志</div>
+      <div class="side-tab" id="tabAuto" onclick="switchSideTab('auto')">全自动管理</div>
     </div>
     <div class="side-pane active" id="paneCapability">
       <div class="side-header">
@@ -1263,6 +1298,16 @@
         <div class="side-tip">点击本标签页开始加载日志…</div>
       </div>
       <button class="jump-latest" id="jumpLatestBtn" onclick="jumpToLatestLog()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="4" x2="12" y2="18"/><polyline points="6 12 12 18 18 12"/></svg>跳到最新</button>
+    </div>
+    <div class="side-pane" id="paneAuto">
+      <div class="side-header">
+        <span>全自动管理（已授权命令族）</span>
+        <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="clearAllLearnedAuth()">全部禁止</button>
+      </div>
+      <div class="auto-intro" id="autoIntro">这些命令已授权全自动执行，无需逐条确认。「禁止」后立即从列表移除，下次将重新弹窗确认。</div>
+      <div class="auto-scroll" id="autoList">
+        <div class="side-tip">加载中…</div>
+      </div>
     </div>
   </div>
 
@@ -2366,13 +2411,74 @@
 
   // ---- 侧栏双标签：能力 / 运行日志 ----
   function switchSideTab(which) {
-    const tabs = ['capability', 'logs'];
+    const tabs = ['capability', 'logs', 'auto'];
     for (const t of tabs) {
       document.getElementById('tab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === which);
       document.getElementById('pane' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === which);
     }
     if (which === 'capability') loadCapabilities();
     if (which === 'logs') startLogs();
+    if (which === 'auto') loadLearnedAuth();
+  }
+
+  // ---- 全自动管理：拉取已授权命令族 + 风险分级，支持单条/全部禁止 ----
+  async function loadLearnedAuth() {
+    const box = document.getElementById('autoList');
+    if (!box) return;
+    try {
+      const res = await fetch('/api/learned-auth');
+      const data = await res.json();
+      const records = data.records || [];
+      if (!records.length) {
+        box.innerHTML = '<div class="auto-empty">当前没有全自动授权的命令。<br>在命令确认卡片点「是，且以后同类免确认」后会出现在这里。</div>';
+        return;
+      }
+      const riskClass = { '无': 'risk-none', '低': 'risk-low', '中': 'risk-mid', '高': 'risk-high' };
+      box.innerHTML = records.map(r => {
+        const sig = String(r.sig || '');
+        const risk = String(r.risk || '高');
+        const rc = riskClass[risk] || 'risk-high';
+        const desc = String(r.purpose || '（无说明）');
+        const reason = String(r.risk_reason || '');
+        const meta = [r.created_at ? '授权于 ' + r.created_at : '',
+                      r.hits ? '已免确认 ' + r.hits + ' 次' : ''].filter(Boolean).join(' · ');
+        return '<div class="auto-rule">' +
+          '<div class="auto-rule-head">' +
+            '<span class="auto-risk ' + rc + '">' + escapeHtml(risk) + '风险</span>' +
+            '<span class="auto-sig" title="' + escapeHtml(sig) + '">' + escapeHtml(sig) + '</span>' +
+          '</div>' +
+          '<div class="auto-desc">' + escapeHtml(desc) + '</div>' +
+          (reason ? '<div class="auto-meta">' + escapeHtml(reason) + '</div>' : '') +
+          (meta ? '<div class="auto-meta">' + escapeHtml(meta) + '</div>' : '') +
+          '<button class="auto-ban" onclick="banLearnedAuth(\'' + encodeURIComponent(sig) + '\')">禁止全自动</button>' +
+        '</div>';
+      }).join('');
+    } catch (e) {
+      box.innerHTML = '<div class="auto-empty">加载失败：' + escapeHtml(String(e)) + '</div>';
+    }
+  }
+
+  async function banLearnedAuth(sigEncoded) {
+    const sig = decodeURIComponent(sigEncoded);
+    if (!confirm('确定禁止该命令族全自动吗？\n' + sig + '\n\n禁止后立即从列表移除，下次会重新弹窗确认。')) return;
+    try {
+      const res = await fetch('/api/learned-auth?sig=' + encodeURIComponent(sig), { method: 'DELETE' });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || '禁止失败');
+      toast('已禁止全自动：' + sig);
+      loadLearnedAuth();
+    } catch (e) { toast('禁止失败：' + e); }
+  }
+
+  async function clearAllLearnedAuth() {
+    if (!confirm('确定禁止【全部】全自动授权吗？\n所有命令下次都会重新弹窗确认。')) return;
+    try {
+      const res = await fetch('/api/learned-auth?all=1', { method: 'DELETE' });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || '操作失败');
+      toast('已禁止全部全自动（移除 ' + d.removed + ' 条）');
+      loadLearnedAuth();
+    } catch (e) { toast('操作失败：' + e); }
   }
 
   // ---- 运行日志：轮询 /api/logs（带序号增量），渲染到日志面板 ----
@@ -3481,8 +3587,17 @@
         learnBtn = document.createElement('button');
         learnBtn.className = 'btn-primary btn-learn';
         learnBtn.innerHTML = IC.check + '<span>是，且以后同类免确认</span>';
-        learnBtn.title = '记录该命令族签名到授权账本；可随时在设置里撤销。危险命令不会出现此按钮。';
+        const riskLv = String(action.risk_level || '');
+        learnBtn.title = '记录该命令族签名到授权账本；可随时在「全自动管理」页撤销。'
+          + (['中', '高'].includes(riskLv) ? '（该命令有风险，将二次确认）' : '');
         learnBtn.onclick = () => {
+          // 2026-12-17：所有命令均可加入全自动；中/高风险需二次警示确认，防误点永久授权。
+          if (['中', '高'].includes(riskLv)) {
+            const warn = riskLv === '高'
+              ? '⚠️ 高风险命令：该命令含对外发布或删除类动作，加入全自动后同类命令将【永久免确认】执行。\n\n确定要授权吗？'
+              : '⚠️ 中风险命令：该命令会改动本地文件/状态，加入全自动后同类命令将免确认执行。\n\n确定要授权吗？';
+            if (!confirm(warn)) return;
+          }
           const sel = choiceSelected('是'); sel.push('__LEARN__');
           submitAction(learnBtn, sel, true);
         };
