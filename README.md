@@ -1,3 +1,5 @@
+![工欲善其事，必先利其器 — Local AI Workbench](assets/banner.svg)
+
 # Local AI Workbench
 
 ![Local AI Workbench UI](assets/preview.png)

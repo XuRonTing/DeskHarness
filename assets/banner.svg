@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="工欲善其事，必先利其器">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBF8F1"/>
+      <stop offset="100%" stop-color="#F2EDE2"/>
+    </linearGradient>
+    <linearGradient id="seal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A84536"/>
+      <stop offset="100%" stop-color="#8A3126"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 米纸底 + 细边框：自带背景，GitHub 亮/暗主题下都清晰 -->
+  <rect x="6" y="6" width="1188" height="288" rx="10" fill="url(#paper)" stroke="#D8CEBE" stroke-width="2"/>
+  <rect x="16" y="16" width="1168" height="268" rx="6" fill="none" stroke="#E4DACA" stroke-width="1"/>
+
+  <!-- 顶部/底部金色细线 -->
+  <line x1="60" y1="60" x2="1140" y2="60" stroke="#C8A45C" stroke-width="1.5" opacity="0.65"/>
+  <line x1="60" y1="240" x2="1140" y2="240" stroke="#C8A45C" stroke-width="1.5" opacity="0.65"/>
+
+  <!-- 朱砂印章「器」 -->
+  <g transform="translate(70, 108)">
+    <rect x="0" y="0" width="84" height="84" rx="8" fill="url(#seal)"/>
+    <rect x="7" y="7" width="70" height="70" rx="4" fill="none" stroke="#F5E9DC" stroke-width="1.5" opacity="0.8"/>
+    <text x="42" y="60" text-anchor="middle" font-family="'Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun',serif" font-size="52" font-weight="700" fill="#FBF3E9">器</text>
+  </g>
+
+  <!-- 竖线分隔 -->
+  <line x1="182" y1="88" x2="182" y2="212" stroke="#D8CEBE" stroke-width="1.5"/>
+
+  <!-- 主标语 -->
+  <text x="218" y="152" font-family="'Noto Serif CJK SC','Source Han Serif SC','Songti SC','SimSun',serif" font-size="52" font-weight="700" fill="#2E2822" letter-spacing="6">工欲善其事，必先利其器</text>
+
+  <!-- 英文副标题 -->
+  <text x="221" y="196" font-family="-apple-system,'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="16" fill="#8A7F70" letter-spacing="2">SHARPEN THE TOOLS BEFORE THE WORK · A LOCAL-FIRST AI WORKBENCH</text>
+</svg>
