@@ -45,6 +45,14 @@ The side panel collapses to a 76px rail with the four gauges stacked vertically,
 
 > The approval card is where "human in the loop" lands: for irreversible or outward-visible actions (deletes, system-config changes, publishing, payments), the agent doesn't act on its own. It lays out the command verbatim with a backend-generated purpose note and hands the decision to you. "Allow once" passes only the current command; "allow this family permanently" records it in the full-auto list above (revocable anytime) so similar commands stop interrupting you. Dangerous commands never show the third button. The purpose note is only an aid — the full command stays visible verbatim, so a persuasive description can't smuggle in consent.
 
+**Runtime logs** — the "Logs" side tab streams output from llama, the web service, and the runtime, color-coded by source:
+
+![Runtime logs](assets/runtime-logs.png)
+
+**Built-in terminal** — an in-page interactive terminal (ConPTY) opened from the top bar, with ANSI colors and cmd.exe / PowerShell support; long-running processes don't interrupt the conversation:
+
+![Built-in terminal](assets/terminal.png)
+
 > Screenshots are rendered from the sanitized UI with simulated data; they show layout and features, not real machine metrics or conversation history.
 
 ---
