@@ -1,5 +1,7 @@
 # Local AI Workbench
 
+![Local AI Workbench UI](assets/preview.png)
+
 A local-first personal AI workbench: a Python backend, a single-page web UI, and an optional native desktop shell (pywebview / WebView2). It runs a local GGUF model through `llama.cpp` (with an optional Ollama-compatible slot), keeps long-term memory in plain Markdown/JSONL files, and exposes a tool-calling agent that can read/write local files, run shell commands, browse the web, and drive a browser — with a built-in human-approval gate for risky actions.
 
 > Everything runs on your own machine. No account, no cloud API key, and no telemetry are required for the core experience.
