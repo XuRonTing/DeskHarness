@@ -931,6 +931,18 @@
     .auto-intro {
       font-size: 11.5px; line-height: 1.6; color: var(--ink-3); padding: 10px 12px 4px;
     }
+    /* 全自动管理：风险等级筛选 tab（全部/高/中/低/无） */
+    .auto-filter-tabs {
+      display: flex; gap: 3px; padding: 6px 10px 8px; border-bottom: 1px solid var(--line);
+    }
+    .auto-filter-tab {
+      flex: 1; text-align: center; font-size: 11px; padding: 4px 2px; border-radius: 3px;
+      color: var(--ink-3); cursor: pointer; border: 1px solid transparent;
+    }
+    .auto-filter-tab:hover { color: var(--seal-d); border-color: var(--line-2); }
+    .auto-filter-tab.active {
+      color: var(--seal); background: var(--card); border-color: var(--line-2); font-weight: 600;
+    }
     .auto-scroll {
       flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 14px;
       background: var(--paper-2); border-top: 1px solid var(--line);
@@ -1305,6 +1317,13 @@
         <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="clearAllLearnedAuth()">全部禁止</button>
       </div>
       <div class="auto-intro" id="autoIntro">这些命令已授权全自动执行，无需逐条确认。「禁止」后立即从列表移除，下次将重新弹窗确认。</div>
+      <div class="auto-filter-tabs" id="autoFilterTabs">
+        <div class="auto-filter-tab active" data-risk="全部" onclick="setAutoRiskFilter('全部')">全部</div>
+        <div class="auto-filter-tab" data-risk="高" onclick="setAutoRiskFilter('高')">高风险</div>
+        <div class="auto-filter-tab" data-risk="中" onclick="setAutoRiskFilter('中')">中风险</div>
+        <div class="auto-filter-tab" data-risk="低" onclick="setAutoRiskFilter('低')">低风险</div>
+        <div class="auto-filter-tab" data-risk="无" onclick="setAutoRiskFilter('无')">无风险</div>
+      </div>
       <div class="auto-scroll" id="autoList">
         <div class="side-tip">加载中…</div>
       </div>
@@ -2422,37 +2441,61 @@
   }
 
   // ---- 全自动管理：拉取已授权命令族 + 风险分级，支持单条/全部禁止 ----
+  let _learnedRecords = [];        // 已授权记录缓存（切换风险 tab 不重复请求后端）
+  let _autoRiskFilter = '全部';    // 当前风险筛选：全部/高/中/低/无
+
+  function setAutoRiskFilter(risk) {
+    _autoRiskFilter = risk;
+    document.querySelectorAll('#autoFilterTabs .auto-filter-tab').forEach(el => {
+      el.classList.toggle('active', el.dataset.risk === risk);
+    });
+    renderLearnedAuth();
+  }
+
+  function renderLearnedAuth() {
+    const box = document.getElementById('autoList');
+    if (!box) return;
+    const records = _autoRiskFilter === '全部'
+      ? _learnedRecords
+      : _learnedRecords.filter(r => String(r.risk || '高') === _autoRiskFilter);
+    if (!_learnedRecords.length) {
+      box.innerHTML = '<div class="auto-empty">当前没有全自动授权的命令。<br>在命令确认卡片点「是，且以后同类免确认」后会出现在这里。</div>';
+      return;
+    }
+    if (!records.length) {
+      box.innerHTML = '<div class="auto-empty">「' + escapeHtml(_autoRiskFilter) + '风险」分类下没有授权命令。</div>';
+      return;
+    }
+    const riskClass = { '无': 'risk-none', '低': 'risk-low', '中': 'risk-mid', '高': 'risk-high' };
+    box.innerHTML = records.map(r => {
+      const sig = String(r.sig || '');
+      const risk = String(r.risk || '高');
+      const rc = riskClass[risk] || 'risk-high';
+      const desc = String(r.purpose || '（无说明）');
+      const reason = String(r.risk_reason || '');
+      const meta = [r.created_at ? '授权于 ' + r.created_at : '',
+                    r.hits ? '已免确认 ' + r.hits + ' 次' : ''].filter(Boolean).join(' · ');
+      return '<div class="auto-rule">' +
+        '<div class="auto-rule-head">' +
+          '<span class="auto-risk ' + rc + '">' + escapeHtml(risk) + '风险</span>' +
+          '<span class="auto-sig" title="' + escapeHtml(sig) + '">' + escapeHtml(sig) + '</span>' +
+        '</div>' +
+        '<div class="auto-desc">' + escapeHtml(desc) + '</div>' +
+        (reason ? '<div class="auto-meta">' + escapeHtml(reason) + '</div>' : '') +
+        (meta ? '<div class="auto-meta">' + escapeHtml(meta) + '</div>' : '') +
+        '<button class="auto-ban" onclick="banLearnedAuth(\'' + encodeURIComponent(sig) + '\')">禁止全自动</button>' +
+      '</div>';
+    }).join('');
+  }
+
   async function loadLearnedAuth() {
     const box = document.getElementById('autoList');
     if (!box) return;
     try {
       const res = await fetch('/api/learned-auth');
       const data = await res.json();
-      const records = data.records || [];
-      if (!records.length) {
-        box.innerHTML = '<div class="auto-empty">当前没有全自动授权的命令。<br>在命令确认卡片点「是，且以后同类免确认」后会出现在这里。</div>';
-        return;
-      }
-      const riskClass = { '无': 'risk-none', '低': 'risk-low', '中': 'risk-mid', '高': 'risk-high' };
-      box.innerHTML = records.map(r => {
-        const sig = String(r.sig || '');
-        const risk = String(r.risk || '高');
-        const rc = riskClass[risk] || 'risk-high';
-        const desc = String(r.purpose || '（无说明）');
-        const reason = String(r.risk_reason || '');
-        const meta = [r.created_at ? '授权于 ' + r.created_at : '',
-                      r.hits ? '已免确认 ' + r.hits + ' 次' : ''].filter(Boolean).join(' · ');
-        return '<div class="auto-rule">' +
-          '<div class="auto-rule-head">' +
-            '<span class="auto-risk ' + rc + '">' + escapeHtml(risk) + '风险</span>' +
-            '<span class="auto-sig" title="' + escapeHtml(sig) + '">' + escapeHtml(sig) + '</span>' +
-          '</div>' +
-          '<div class="auto-desc">' + escapeHtml(desc) + '</div>' +
-          (reason ? '<div class="auto-meta">' + escapeHtml(reason) + '</div>' : '') +
-          (meta ? '<div class="auto-meta">' + escapeHtml(meta) + '</div>' : '') +
-          '<button class="auto-ban" onclick="banLearnedAuth(\'' + encodeURIComponent(sig) + '\')">禁止全自动</button>' +
-        '</div>';
-      }).join('');
+      _learnedRecords = data.records || [];
+      renderLearnedAuth();
     } catch (e) {
       box.innerHTML = '<div class="auto-empty">加载失败：' + escapeHtml(String(e)) + '</div>';
     }
@@ -4153,6 +4196,13 @@
     const handleEvent = (ev) => {
       noteLiveness(ev);   // 任意事件（含 heartbeat）都刷新"连接活着"的时间戳
       if (ev.type === 'heartbeat') return;   // 心跳只用于活性判定，不进入正文/思考内容
+      // 2026-12-17：命令加入全自动后，后端推事件 → 即时刷新「全自动管理」缓存，
+      // 用户无需转到该 tab 才看到新授权；当前筛选态保持不变。
+      if (ev.type === 'learned_auth_updated') {
+        loadLearnedAuth();
+        toast('已加入全自动管理：' + (ev.sig || ''));
+        return;
+      }
       if (ev.type === 'steer_injected') {
         // Mid-Turn Steering：在时间线里打一枚「已采纳实时指引」徽章，与正文同屏可见。
         const badge = document.createElement('div');

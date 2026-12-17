@@ -27,17 +27,23 @@ A local-first personal AI workbench: a Python backend, a single-page web UI, and
 
 ## Screenshots
 
-**Main workbench** — streaming chat, real-time resource gauges (GPU / VRAM / RAM / tokens-per-second), and a collapsible side panel:
+**Main workbench** — streaming chat, real-time resource gauges (GPU / VRAM / RAM / tokens-per-second), and a capability/expert panel:
 
 ![Main workbench](assets/preview.png)
 
-**Full-auto management** — command families granted permanent approval, with deterministic risk grading and one-click revocation:
+The side panel collapses to a 76px rail with the four gauges stacked vertically, widening the chat area — ideal for focused conversations or wide tables:
+
+![Main workbench with side panel collapsed](assets/preview-collapsed.png)
+
+**Full-auto management** — command families granted permanent approval, with deterministic risk grading (filterable by level) and one-click revocation:
 
 ![Full-auto management panel](assets/auto-auth.png)
 
 **Approval gate** — the command is shown verbatim, a deterministic purpose note explains it, and three choices are offered (allow once / deny / allow this family permanently):
 
 ![Approval card](assets/approval-card.png)
+
+> The approval card is where "human in the loop" lands: for irreversible or outward-visible actions (deletes, system-config changes, publishing, payments), the agent doesn't act on its own. It lays out the command verbatim with a backend-generated purpose note and hands the decision to you. "Allow once" passes only the current command; "allow this family permanently" records it in the full-auto list above (revocable anytime) so similar commands stop interrupting you. Dangerous commands never show the third button. The purpose note is only an aid — the full command stays visible verbatim, so a persuasive description can't smuggle in consent.
 
 > Screenshots are rendered from the sanitized UI with simulated data; they show layout and features, not real machine metrics or conversation history.
 

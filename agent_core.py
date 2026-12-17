@@ -4986,6 +4986,10 @@ class AgentSession:
                 written, sig = _record_learned_auth(fn_name, args)
                 learn_msg = (f"\n[命令族授权已记录：{sig}]" if written else
                              "\n[该命令含高危/非只读操作，已按一次性放行，未加入免确认]")
+                # 2026-12-17：授权成功后推独立事件，前端「全自动管理」列表即时静默刷新
+                # （无需用户来回切换 tab 才看到新授权的命令族）。
+                if written:
+                    emit({"type": "learned_auth_updated", "sig": sig})
             # 用户放行后、工具执行前推状态信号（慢工具如 run_shell 需要；拒绝时不推）。
             # 瞬间完成的工具会被紧随其后的 tool 完成事件立即覆盖，无副作用。
             if approved:
