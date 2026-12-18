@@ -12,6 +12,17 @@ A local-first personal AI workbench: a Python backend, a single-page web UI, and
 
 ---
 
+## Why local-first, and what makes this different
+
+Most agent harnesses assume a cloud API with a large context and a sandboxed Linux container. This project is built around the opposite constraint: **a single consumer GPU (~16GB VRAM), the native Windows desktop, and data that never has to leave the machine.**
+
+- **MoE layer offloading on one GPU** — `llama.cpp` slot config splits a MoE model across VRAM and system RAM (e.g. 35B-A3B with `n_gpu_layers=99`, expert weights streamed from RAM), with a separate `mmproj` for local vision. A 32K context is sustained by a deterministic 70%-threshold rolling compression that keeps the latest 6 turns intact.
+- **Dual-engine desktop control** — standard windows and web pages are driven through a **zero-screenshot UIA control tree** (millisecond-level, no focus stealing); self-drawn or visual-only surfaces fall back to screenshots plus **before/after pixel-diff verification**, backed by a procedural-memory ledger of per-app operation tips.
+- **Deterministic safety gate** — a command-risk classifier with a read-only allowlist and a destructive-verb/redirect blocklist; inline Python is checked by an **AST whitelist with hard deny** before it runs. Risky or outbound actions require an in-UI approval card.
+- **Local execution, optional cloud coaching (off by default)** — the local agent is the executor. A cloud advisor gateway exists but is **explicitly mention-only and disabled by default**; all outbound text is sanitized, thresholds come from config formulas (no hardcoded numbers), and an offline/misconfigured advisor degrades to local-only without blocking.
+
+---
+
 ## Features
 
 - **Local LLM runtime** — load GGUF models directly via `llama-server`, with configurable model slots (switch at runtime via a batch script), GPU offload, and optional multimodal (vision) support through a separate mmproj model.
