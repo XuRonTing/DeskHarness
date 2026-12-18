@@ -6,7 +6,7 @@
 
 ![工作台主界面](assets/preview.png)
 
-一个**本地优先**的个人 AI 工作台:Python 后端 + 单页 Web UI + 可选原生桌面壳(pywebview / WebView2)。通过 `llama.cpp` 直接驱动本地 GGUF 模型,用纯文本 Markdown/JSONL 保存长期记忆,并暴露一个可调用工具的智能体——能读写本地文件、执行 Shell、抓取网页、驱动浏览器——内建人工审批门禁管控危险操作。
+一个面向 16GB 消费级显卡与原生 Windows 的**本地优先轻量级 OS / GUI 智能体底座（OS & GUI Agent Harness）**:Python 后端 + 单页 Web UI + 可选原生桌面壳(pywebview / WebView2)。通过 `llama.cpp` 直接驱动本地 GGUF 模型,用纯文本 Markdown/JSONL 保存长期记忆,并暴露一个可调用工具的智能体——能读写本地文件、执行 Shell、抓取网页、驱动浏览器——内建人工审批门禁管控危险操作。
 
 > 一切都在你自己的机器上运行。核心体验不需要账号、不需要云端 API Key,也没有遥测。
 
