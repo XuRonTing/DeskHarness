@@ -13,7 +13,7 @@
 
 import json
 import os
-# 2026-12-16：系统可能存在 HTTP_PROXY 环境变量，WebView2 的 Chromium 内核可能
+# 2026-12-16：系统有 HTTP_PROXY 环境变量，WebView2 的 Chromium 内核可能
 # 绕过 Python 侧 NO_PROXY 把本地回环 8765 也走代理 → 前端连不上、卡"连接中"。
 # 必须在 import webview（WebView2 初始化）之前强制写入，三道保险：
 #   1) NO_PROXY/no_proxy：标准的 Python/urllib 代理豁免；

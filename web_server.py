@@ -59,11 +59,95 @@ def _shell_mirror_hook(ev: dict):
 _agent_core.set_shell_mirror_hook(_shell_mirror_hook)
 
 app = FastAPI()
-session = AgentSession()
 
 # 当前在跑的生成任务：job_id -> 取消令牌。前端“停止”只停对应任务，不动队列里其他消息。
 _active_jobs: dict[str, GenerationCancel] = {}
 _active_jobs_lock = threading.Lock()
+
+# ---- job 事件流：落盘 + 断点重放（2026-12-17 方案A）----
+# 设计：emit 双写（① 推给当前连接队列 ② 追加到 job 事件文件 JSONL）；
+# 刷新后新连接调 /api/job/events 拿历史事件重放，再调 /api/job/subscribe?after_seq=N
+# 补发 gap 并续订阅实时增量——不依赖旧连接，无丢事件。
+import queue as _queue
+_JOB_EVENTS_DIR = BASE_DIR / ".job_events"
+_JOB_TTL_SEC = 3600          # 完成后事件文件保留 1 小时（供刷新重放），超时清理
+_JOB_SUBSCRIBERS: dict[str, set] = {}   # job_id -> 订阅队列集合（支持刷新后新连接接管）
+_JOB_SUB_LOCK = threading.Lock()
+_JOB_SEQ: dict[str, int] = {}           # job_id -> 当前事件序号（线程内递增，无锁因单 drive 线程写）
+_JOB_SENTINEL = object()                # 全局唯一终止哨兵：drive 广播与 subscribe 判断必须用同一对象，否则 is 判断失效
+
+
+def _job_file(job_id: str) -> Path:
+    return _JOB_EVENTS_DIR / f"{job_id}.jsonl"
+
+
+def _job_append(job_id: str, event: dict) -> None:
+    """落盘单条事件（带序号 seq，用于新连接 gap 补发）。失败不影响主流程。"""
+    try:
+        _JOB_EVENTS_DIR.mkdir(parents=True, exist_ok=True)
+        seq = _JOB_SEQ.get(job_id, 0) + 1
+        _JOB_SEQ[job_id] = seq
+        rec = dict(event); rec["_seq"] = seq; rec["_ts"] = time.time()
+        with _job_file(job_id).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        _rt.log("web", f"[job-events] 落盘失败 job={job_id}: {type(e).__name__}: {e}")
+
+
+def _job_publish(job_id: str, event: dict) -> None:
+    """emit 核心：落盘 + 推给该 job 的所有订阅队列（含刷新后新连接）。"""
+    _job_append(job_id, event)
+    with _JOB_SUB_LOCK:
+        subs = list(_JOB_SUBSCRIBERS.get(job_id, ()))
+    for q in subs:
+        try:
+            q.put(event)
+        except Exception:
+            pass
+
+
+def _job_cleanup_expired() -> int:
+    """清理过期 job 事件文件：完成(文件末尾有 _terminal 事件)且超过 TTL，或文件 mtime 超 TTL×2。
+    启动与每次新 job 创建时调用，避免临时文件无限堆积。"""
+    n = 0
+    try:
+        if not _JOB_EVENTS_DIR.exists():
+            return 0
+        now = time.time()
+        for p in _JOB_EVENTS_DIR.glob("*.jsonl"):
+            try:
+                age = now - p.stat().st_mtime
+                terminal = False
+                # 读末尾一行判断是否已终态（done/stopped/error/action_required 都算流结束）
+                with p.open("r", encoding="utf-8") as f:
+                    tail = f.readlines()[-1:]  # 小文件，可接受
+                if tail:
+                    last = json.loads(tail[0])
+                    terminal = last.get("type") in ("done", "stopped", "error", "action_required", "loop_guard")
+                if age > _JOB_TTL_SEC and terminal:
+                    p.unlink(); n += 1
+                elif age > _JOB_TTL_SEC * 3:   # 防僵尸：无终态也强制清理（如进程崩溃残留）
+                    p.unlink(); n += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return n
+
+
+_job_cleanup_expired()   # 启动即清理上次崩溃/过期残留
+
+
+def _is_busy() -> bool:
+    """会话切换/删除的前置守卫：有正在生成的任务时拒绝，避免上下文串台。"""
+    with _active_jobs_lock:
+        return bool(_active_jobs)
+
+
+# 多会话管理器：session -> manager.current（同一 active_id 内恒为同一实例，内存态不丢）。
+# AgentSession 的长期记忆仍来自 get_system_prompt()（现有账本），新会话自动继承，无双真相源。
+from session_manager import SessionManager, SESSIONS_DIR, _safe_id
+manager = SessionManager(busy_check=_is_busy)
 
 
 class ChatRequest(BaseModel):
@@ -161,6 +245,10 @@ class CapabilityRequest(BaseModel):
     name: str
 
 
+class SettingsRequest(BaseModel):
+    confirm_risk_threshold: str
+
+
 # 本地图片安全读取：目录白名单 + 路径穿越防护（来源 code_artifact (8)，按用户拍板加严）
 _ALLOWED_IMG_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 # 图片目录白名单：工作台目录 + 桌面 + 系统临时目录。
@@ -227,15 +315,18 @@ def _collect_resources() -> dict:
     """采 GPU 利用率/显存与系统内存。任何异常都降级为 null，status 接口永不因监控失败而报错。"""
     now = time.monotonic()
     cached = _resource_cache
-    # 吐字速度来自流式 token 打点（8s 滑动窗口），每次轮询都重算——不跟 GPU/RAM 一起 TTL 缓存，
-    # 否则仪表盘会滞后 1.5s 且空闲时不能及时归零。
+    # 生成速率来自流式 token 打点（8s 滑动窗口 + 四阶段状态机），每次轮询都重算——
+    # 不跟 GPU/RAM 一起 TTL 缓存，否则仪表盘滞后 1.5s 且空闲时不能及时归零。
+    # rate = {phase: prefill/thinking/decode/idle, tps, name: 吞字/思考/吐字, sub}
     try:
-        tps = _agent_core.current_tps()
+        rate = _agent_core.current_rate()
     except Exception:
-        tps = None
+        rate = None
+    tps = rate.get("tps") if isinstance(rate, dict) else None
     if cached["data"] is not None and now - cached["ts"] < _RESOURCE_TTL:
         fresh = dict(cached["data"])
         fresh["tps"] = tps
+        fresh["rate"] = rate
         return fresh
     data = {"gpu": None, "ram": None}
 
@@ -272,11 +363,21 @@ def _collect_resources() -> dict:
     except Exception:
         pass
 
-    data["tps"] = tps   # 本次实算的吐字速度（缓存命中分支已在上面更新）
+    data["tps"] = tps      # 兼容旧前端：纯数值
+    data["rate"] = rate    # 新前端：{phase, tps, name, sub}，驱动第 4 表盘动态标签
 
     cached["data"] = data
     cached["ts"] = now
     return data
+
+
+@app.get("/api/rate")
+def get_rate():
+    """轻量高频端点：只返回第 4 表盘所需速率状态，供前端 0.5s 轮询（避免拉完整 /api/status 的大 profile 文本）。"""
+    try:
+        return {"rate": _agent_core.current_rate()}
+    except Exception:
+        return {"rate": {"phase": "idle", "tps": None, "name": "吐字", "sub": "token/s"}}
 
 
 @app.get("/api/status")
@@ -314,9 +415,109 @@ def get_history():
     """拉取上次会话的展示记录，供前端刷新/重开后还原聊天气泡。
     pending_action_id：当前真正待拍板卡片的 tool_call_id（权威真值）——
     前端据此区分『已处理的历史卡片』(禁用防重复) 与『还没点过的待拍板卡片』(保持可点)。"""
-    log = session.history()
+    log = manager.current.history()
     return {"ok": True, "history": log, "count": len(log),
-            "pending_action_id": session.pending_action_id()}
+            "pending_action_id": manager.current.pending_action_id()}
+
+
+# ---- 任务队列持久化（2026-12-17）：排队消息跨刷新/重启不丢 ----
+# 独立小文件 sessions/<sid>.queue.json（不写进会话大 JSON，避免每次队列变动重写 messages）。
+# 按 manager.active_id 隔离——多会话切换后各会话队列互不串台。
+def _queue_file(sid: str) -> Path:
+    return SESSIONS_DIR / f"{sid}.queue.json"
+
+
+class QueueRequest(BaseModel):
+    jobs: list[dict] = []
+
+
+@app.get("/api/queue")
+def get_queue():
+    """拉取当前会话的排队任务（供前端刷新后恢复队列面板）。"""
+    sid = manager.active_id
+    if not _safe_id(sid):
+        return {"ok": True, "jobs": []}
+    p = _queue_file(sid)
+    if not p.exists():
+        return {"ok": True, "jobs": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        jobs = data.get("jobs", []) if isinstance(data, dict) else []
+        return {"ok": True, "jobs": jobs if isinstance(jobs, list) else []}
+    except Exception:
+        return {"ok": True, "jobs": []}
+
+
+@app.post("/api/queue")
+def save_queue(req: QueueRequest):
+    """持久化当前会话的排队任务（前端入队/出队/移动/删除/置顶后调用）。原子写。"""
+    sid = manager.active_id
+    if not _safe_id(sid):
+        return {"ok": False, "error": "无效会话"}
+    try:
+        p = _queue_file(sid)
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"jobs": req.jobs}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+        return {"ok": True, "count": len(req.jobs)}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+# ---- 多会话 REST 接口（短期会话层；长期记忆仍走现有账本，不在此处）----
+class SessionSwitchRequest(BaseModel):
+    session_id: str = ""
+
+
+class SessionRenameRequest(BaseModel):
+    session_id: str = ""
+    title: str = ""
+
+
+@app.get("/api/sessions")
+def list_sessions():
+    """会话列表：按 updated_at 倒序，供前端胶囊下拉渲染。"""
+    items = manager.list_ids()
+    return {"ok": True, "sessions": items, "active_id": manager.active_id, "count": len(items)}
+
+
+@app.post("/api/sessions/new")
+def new_session():
+    """新建空会话并切为活跃；长期记忆由 get_system_prompt 自动继承。"""
+    sid = manager.new_session()
+    return {"ok": True, "session_id": sid, "active_id": manager.active_id}
+
+
+@app.post("/api/sessions/switch")
+def switch_session(req: SessionSwitchRequest):
+    """切换会话：有运行中推理时拒绝（防串台），成功返回该会话的展示记录供前端重绘。"""
+    ok, reason, history = manager.switch(req.session_id)
+    if not ok:
+        return {"ok": False, "error": reason}
+    return {"ok": True, "active_id": manager.active_id, "history": history or [],
+            "pending_action_id": manager.current.pending_action_id()}
+
+
+@app.patch("/api/sessions/{session_id}")
+def rename_session(session_id: str, req: SessionRenameRequest):
+    """重命名会话标题；空标题拒绝。"""
+    if req.session_id and req.session_id != session_id:
+        return {"ok": False, "error": "session_id 不一致"}
+    ok = manager.rename(session_id, req.title)
+    return {"ok": ok, "title": req.title if ok else ""}
+
+
+@app.delete("/api/sessions/{session_id}")
+def delete_session(session_id: str):
+    """删除会话；删当前活跃会话时自动新建兜底，返回新 active_id。"""
+    if session_id == manager.active_id and _is_busy():
+        return {"ok": False, "error": "助手正在生成，请等待完成后再删除当前会话"}
+    deleted, switched = manager.delete(session_id)
+    if not deleted:
+        return {"ok": False, "error": "会话不存在或删除失败"}
+    return {"ok": True, "deleted_id": session_id, "active_id": manager.active_id,
+            "switched_to_new": switched}
 
 
 @app.get("/api/learned-auth")
@@ -356,13 +557,13 @@ def steer_current_run(req: SteerRequest):
     clean_text = (req.text or "").strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="插话内容不能为空")
-    ok = session.push_steer_hint(clean_text)
-    return {"ok": ok, "queued_hints": len(session.steer_hints)}
+    ok = manager.current.push_steer_hint(clean_text)
+    return {"ok": ok, "queued_hints": len(manager.current.steer_hints)}
 
 
 @app.post("/api/reset")
 def reset_chat():
-    session.reset(clear_disk=True)
+    manager.current.reset(clear_disk=True)
     return {"ok": True}
 
 
@@ -489,8 +690,8 @@ def terminal_stop(req: TerminalOpRequest):
 def get_capabilities():
     """能力目录 + 当前激活态 + 完整上下文占用明细（system/画像/工具/能力/历史，实测非硬编码）。"""
     catalog = get_capabilities_catalog()
-    active = session.list_capabilities()
-    usage = session.context_usage()
+    active = manager.current.list_capabilities()
+    usage = manager.current.context_usage()
     return {
         **catalog,
         "active": active,
@@ -500,14 +701,52 @@ def get_capabilities():
     }
 
 
+@app.get("/api/settings")
+def get_settings():
+    """全局设置：确认阈值等。前端据此渲染配置 UI 与决定高风险是否二次确认。"""
+    return {
+        "confirm_risk_threshold": _agent_core.get_confirm_threshold(),
+        "thresholds": list(_agent_core.CONFIRM_THRESHOLDS),
+        "risk_rank": dict(_agent_core._RISK_RANK),
+    }
+
+
+@app.post("/api/settings")
+def save_settings(req: SettingsRequest):
+    ok, msg = _agent_core.set_confirm_threshold(req.confirm_risk_threshold)
+    return {"ok": ok, "value": msg if ok else "", "error": "" if ok else msg}
+
+
+@app.get("/api/mentionables")
+def get_mentionables():
+    """@点名浮层的候选列表：本地分身 + 所有云端顾问（含未启用，置灰显示）。
+    安全：只回 id/name/badge/model/enabled，绝不返回 api_key/base_url/system_prompt（脱敏硬红线）。
+    """
+    out = [{
+        "id": "embodied_local", "name": "本地分身", "badge": "具身中枢 · 眼与双手",
+        "model": _agent_core.MODEL_NAME, "enabled": True, "is_local": True,
+    }]
+    cfg = _agent_core._load_company_agents()
+    for aid, adv in cfg.get("advisors", {}).items():
+        out.append({
+            "id": aid,
+            "name": str(adv.get("name", aid)),
+            "badge": str(adv.get("badge", "")),
+            "model": str(adv.get("model", "")),
+            "enabled": bool(adv.get("enabled", False)),
+            "is_local": False,
+        })
+    return {"mentionables": out}
+
+
 @app.post("/api/capability/activate")
 def activate_capability(req: CapabilityRequest):
-    return session.activate_capability(req.kind, req.name)
+    return manager.current.activate_capability(req.kind, req.name)
 
 
 @app.post("/api/capability/deactivate")
 def deactivate_capability(req: CapabilityRequest):
-    return session.deactivate_capability(req.kind, req.name)
+    return manager.current.deactivate_capability(req.kind, req.name)
 
 
 @app.post("/api/pick_files")
@@ -544,7 +783,7 @@ def _prepare_user_text(req: ChatRequest):
     saved_img_paths = []
     for idx, b64_str in enumerate(req.images_base64):
         raw_b64 = b64_str.split(",", 1)[1] if "," in b64_str else b64_str
-        img_path = TEMP_IMG_DIR / f"paste_{len(session.messages)}_{idx}.jpg"
+        img_path = TEMP_IMG_DIR / f"paste_{len(manager.current.messages)}_{idx}.jpg"
         img_path.write_bytes(base64.b64decode(raw_b64))
         saved_img_paths.append(str(img_path.resolve()))
         images_b64.append(raw_b64)
@@ -579,7 +818,7 @@ def edit_rollback_api(req: EditRollbackRequest):
     with _active_jobs_lock:
         if _active_jobs:
             raise HTTPException(status_code=409, detail="助手正在生成，请等待完成后再修改历史消息")
-    ok = session.truncate_to_user_turn(req.user_turn_index)
+    ok = manager.current.truncate_to_user_turn(req.user_turn_index)
     if not ok:
         raise HTTPException(status_code=400, detail="无法定位该条历史消息，回滚失败")
     return {"ok": True}
@@ -593,7 +832,7 @@ def chat_endpoint(req: ChatRequest):
     user_text, _images, _paths = _prepare_user_text(req)
     if not user_text:
         return {"status": "error", "reply": "请输入内容或附带文件/图片。"}
-    return session.step(user_input=user_text, deep_think=req.deep_think, show_think=req.show_think,
+    return manager.current.step(user_input=user_text, deep_think=req.deep_think, show_think=req.show_think,
                         images_b64=_images or None, image_paths=_paths or None, queued_tasks=req.queued_tasks)
 
 
@@ -628,10 +867,28 @@ def chat_stream_endpoint(req: ChatRequest):
         # 用队列桥接：step_stream 用 emit 推事件到队列，生成器逐一取出 yield 给前端
         import queue
         q: queue.Queue = queue.Queue()
-        _SENTINEL = object()
+        _job_cleanup_expired()   # 每次新 job 顺带清理过期事件文件
+        _JOB_SEQ.pop(job_id, None)
+        # 新 job 从空事件文件开始（同名 job_id 复用时避免混入旧事件）
+        try:
+            _job_file(job_id).write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        # 写 job_start（带 user 文本）：刷新重放时前端据此补上当前 user 气泡——
+        # user 消息在任务结束 finalize() 才入 display_log，执行中途历史里没有它。
+        _job_append(job_id, {"type": "job_start", "user_text": user_text})
+
+        # 本连接的队列注册为该 job 的订阅者——emit 落盘后统一推给所有订阅者（含刷新后的新连接）
+        with _JOB_SUB_LOCK:
+            _JOB_SUBSCRIBERS.setdefault(job_id, set()).add(q)
 
         def emit(event: dict):
-            q.put(event)
+            # 落盘 + 推送给所有订阅队列（含本连接 q，已注册）。
+            # heartbeat 仅本地活性用，不落盘不广播（否则重放刷屏、其他连接收到无意义心跳）。
+            if event.get("type") != "heartbeat":
+                _job_publish(job_id, event)
+            else:
+                q.put(event)   # 心跳只给本连接，用于活性判定
 
         cancel_token = GenerationCancel()
         with _active_jobs_lock:
@@ -639,7 +896,7 @@ def chat_stream_endpoint(req: ChatRequest):
 
         def drive():
             try:
-                session.step_stream(emit, user_input=user_text,
+                manager.current.step_stream(emit, user_input=user_text,
                                     deep_think=req.deep_think, show_think=req.show_think,
                                     cancel_token=cancel_token, images_b64=_images or None,
                                     image_paths=_paths or None, queued_tasks=req.queued_tasks)
@@ -651,37 +908,137 @@ def chat_stream_endpoint(req: ChatRequest):
             finally:
                 with _active_jobs_lock:
                     _active_jobs.pop(job_id, None)
-                q.put(_SENTINEL)
+                # job 结束：广播终止信号给所有订阅队列（含刷新后接管的新连接），
+                # 否则新连接只能靠心跳空等到超时。终态事件已在 emit 时落盘。
+                with _JOB_SUB_LOCK:
+                    for _sq in list(_JOB_SUBSCRIBERS.get(job_id, ())):
+                        _sq.put(_JOB_SENTINEL)
+                q.put(_JOB_SENTINEL)
 
         import threading
         threading.Thread(target=drive, daemon=True).start()
         started_at = time.monotonic()
         last_token_at = started_at
-        while True:
-            try:
-                item = q.get(timeout=SSE_HEARTBEAT_SEC)
-            except queue.Empty:
-                # 模型长思考时可能几十秒不吐 token。这里仍定期发包，让前端能证明
-                # "服务和连接都活着，只是模型还没出字"，而不是让用户干等猜是不是崩了。
-                now = time.monotonic()
-                yield "data: " + json.dumps({
-                    "type": "heartbeat",
-                    "elapsed": round(now - started_at, 1),
-                    "silent": round(now - last_token_at, 1),
-                    "silent_after": SSE_SILENT_HINT_SEC,
-                    "dead_after": SSE_DEAD_SEC,
-                }, ensure_ascii=False) + "\n\n"
-                continue
-            if item is _SENTINEL:
-                break
-            if isinstance(item, dict) and item.get("type") in ("thinking", "content", "tool"):
-                last_token_at = time.monotonic()
-            yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+        try:
+            while True:
+                try:
+                    item = q.get(timeout=SSE_HEARTBEAT_SEC)
+                except queue.Empty:
+                    # 模型长思考时可能几十秒不吐 token。这里仍定期发包，让前端能证明
+                    # "服务和连接都活着，只是模型还没出字"，而不是让用户干等猜是不是崩了。
+                    now = time.monotonic()
+                    yield "data: " + json.dumps({
+                        "type": "heartbeat",
+                        "elapsed": round(now - started_at, 1),
+                        "silent": round(now - last_token_at, 1),
+                        "silent_after": SSE_SILENT_HINT_SEC,
+                        "dead_after": SSE_DEAD_SEC,
+                    }, ensure_ascii=False) + "\n\n"
+                    continue
+                if item is _JOB_SENTINEL:
+                    break
+                if isinstance(item, dict) and item.get("type") in ("thinking", "content", "tool"):
+                    last_token_at = time.monotonic()
+                yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+        finally:
+            # 连接断开(含刷新)或任务结束：移除本连接的订阅队列，避免注册表泄漏。
+            # drive 线程不受影响——它仍落盘+推给其他(刷新后的)订阅者。
+            with _JOB_SUB_LOCK:
+                subs = _JOB_SUBSCRIBERS.get(job_id)
+                if subs:
+                    subs.discard(q)
+                    if not subs:
+                        _JOB_SUBSCRIBERS.pop(job_id, None)
 
     return StreamingResponse(
         event_gen(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/job/events")
+def job_events(job_id: str):
+    """断点重放：拉取该 job 已落盘的全部事件（带 seq）与运行状态。
+    前端刷新后先调此端点重放历史事件，再用最后 seq 调 /api/job/subscribe 续订阅。
+    status: running(线程仍在跑) / done(流已结束，事件文件含终态) / missing(无事件文件)。
+    """
+    if not job_id or ".." in job_id or "/" in job_id or "\\" in job_id:
+        return {"events": [], "status": "missing", "running": False}
+    p = _job_file(job_id)
+    events = []
+    if p.exists():
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    events.append(json.loads(line))
+        except Exception as e:
+            _rt.log("web", f"[job-events] 读取失败 job={job_id}: {e}")
+    with _active_jobs_lock:
+        running = job_id in _active_jobs
+    terminal = bool(events) and events[-1].get("type") in (
+        "done", "stopped", "error", "action_required", "loop_guard")
+    status = "running" if running else ("done" if terminal else ("missing" if not events else "incomplete"))
+    return {"events": events, "status": status, "running": running,
+            "last_seq": events[-1].get("_seq", 0) if events else 0}
+
+
+@app.get("/api/job/subscribe")
+def job_subscribe(job_id: str, after_seq: int = 0):
+    """断点续订阅：先补发文件中 seq>after_seq 的事件(填补重放到订阅的 gap)，
+    再把本连接注册为订阅者实时收后续事件。不依赖旧连接——刷新后旧 q 已移除，新 q 接管。
+    """
+    def gen():
+        import queue
+        q: queue.Queue = queue.Queue()
+        # ① 补 gap：文件中 seq > after_seq 的事件（可能重放后又发生了几条）
+        p = _job_file(job_id)
+        last_seq = after_seq
+        if p.exists():
+            try:
+                for line in p.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("_seq", 0) > after_seq:
+                        yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+                        last_seq = max(last_seq, ev.get("_seq", 0))
+            except Exception:
+                pass
+        # ② 若已终态 → 直接结束（无需注册订阅）
+        with _active_jobs_lock:
+            still_running = job_id in _active_jobs
+        if not still_running:
+            q.put(_JOB_SENTINEL)
+        # ③ 注册订阅者（race：注册与 job 结束之间可能漏一条；用 active_jobs 二次校验兜底）
+        with _JOB_SUB_LOCK:
+            _JOB_SUBSCRIBERS.setdefault(job_id, set()).add(q)
+        with _active_jobs_lock:
+            ended = job_id not in _active_jobs
+        if ended:
+            q.put(_JOB_SENTINEL)   # 注册瞬间 job 已结束 → 立即收尾，避免挂死
+        try:
+            started = time.monotonic()
+            while True:
+                try:
+                    item = q.get(timeout=SSE_HEARTBEAT_SEC)
+                except queue.Empty:
+                    yield "data: " + json.dumps({
+                        "type": "heartbeat", "elapsed": round(time.monotonic() - started, 1),
+                        "silent": 0, "silent_after": SSE_SILENT_HINT_SEC, "dead_after": SSE_DEAD_SEC,
+                    }, ensure_ascii=False) + "\n\n"
+                    continue
+                if item is _JOB_SENTINEL:
+                    break
+                yield "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+        finally:
+            with _JOB_SUB_LOCK:
+                subs = _JOB_SUBSCRIBERS.get(job_id)
+                if subs:
+                    subs.discard(q)
+                    if not subs:
+                        _JOB_SUBSCRIBERS.pop(job_id, None)
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/action/stream")
@@ -701,10 +1058,25 @@ def action_stream_endpoint(req: ActionRequest):
 
         import queue
         q: queue.Queue = queue.Queue()
-        _SENTINEL = object()
+        _job_cleanup_expired()   # 每次新 job 顺带清理过期事件文件
+        _JOB_SEQ.pop(job_id, None)
+        # 新 job 从空事件文件开始（同名 job_id 复用时避免混入旧事件）
+        try:
+            _job_file(job_id).write_text("", encoding="utf-8")
+        except Exception:
+            pass
+
+        # 本连接的队列注册为该 job 的订阅者——emit 落盘后统一推给所有订阅者（含刷新后的新连接）
+        with _JOB_SUB_LOCK:
+            _JOB_SUBSCRIBERS.setdefault(job_id, set()).add(q)
 
         def emit(event: dict):
-            q.put(event)
+            # 落盘 + 推送给所有订阅队列（含本连接 q，已注册）。
+            # heartbeat 仅本地活性用，不落盘不广播（否则重放刷屏、其他连接收到无意义心跳）。
+            if event.get("type") != "heartbeat":
+                _job_publish(job_id, event)
+            else:
+                q.put(event)   # 心跳只给本连接，用于活性判定
 
         cancel_token = GenerationCancel()
         with _active_jobs_lock:
@@ -712,7 +1084,7 @@ def action_stream_endpoint(req: ActionRequest):
 
         def drive():
             try:
-                session.step_stream(emit, action_response={"selected": req.selected, "confirmed": req.confirmed},
+                manager.current.step_stream(emit, action_response={"selected": req.selected, "confirmed": req.confirmed},
                                     cancel_token=cancel_token, queued_tasks=req.queued_tasks)
             except Exception as e:
                 if cancel_token.is_set():
@@ -722,7 +1094,12 @@ def action_stream_endpoint(req: ActionRequest):
             finally:
                 with _active_jobs_lock:
                     _active_jobs.pop(job_id, None)
-                q.put(_SENTINEL)
+                # job 结束：广播终止信号给所有订阅队列（含刷新后接管的新连接），
+                # 否则新连接只能靠心跳空等到超时。终态事件已在 emit 时落盘。
+                with _JOB_SUB_LOCK:
+                    for _sq in list(_JOB_SUBSCRIBERS.get(job_id, ())):
+                        _sq.put(_JOB_SENTINEL)
+                q.put(_JOB_SENTINEL)
 
         import threading
         threading.Thread(target=drive, daemon=True).start()
@@ -739,7 +1116,7 @@ def action_stream_endpoint(req: ActionRequest):
                     "silent_after": SSE_SILENT_HINT_SEC, "dead_after": SSE_DEAD_SEC,
                 }, ensure_ascii=False) + "\n\n"
                 continue
-            if item is _SENTINEL:
+            if item is _JOB_SENTINEL:
                 break
             if isinstance(item, dict) and item.get("type") in ("thinking", "content", "tool"):
                 last_token_at = time.monotonic()
@@ -754,7 +1131,7 @@ def action_stream_endpoint(req: ActionRequest):
 @app.post("/api/action")
 def action_endpoint(req: ActionRequest):
     """同步兼容接口：保留给旧调用方；前端卡片已改走 /api/action/stream。"""
-    return session.step(action_response={"selected": req.selected, "confirmed": req.confirmed},
+    return manager.current.step(action_response={"selected": req.selected, "confirmed": req.confirmed},
                         queued_tasks=req.queued_tasks)
 
 
@@ -801,7 +1178,7 @@ def feedback_endpoint(req: FeedbackRequest):
 
     # 6. 包装成确认卡片挂起：用户点「是」才真正写入，全程无静默写入
     pa = _agent_core.build_feedback_confirm(result["fact"], result["category"])
-    return session.stage_feedback_confirm(pa)
+    return manager.current.stage_feedback_confirm(pa)
 
 
 # 前端本地库静态资源：白名单放行，禁止用目录挂载暴露画像/账本等敏感文件

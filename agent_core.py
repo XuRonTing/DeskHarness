@@ -1,5 +1,6 @@
 import os
 import re
+import ast
 import math
 import json
 import uuid
@@ -259,6 +260,371 @@ FACT_LEDGER_BACKUP_FILE = BASE_DIR / "fact_ledger.bak.jsonl"
 # 命令族授权账本（2026-12-17）：用户点「是，且以后同类免确认」后写入的确定性命令族签名。
 # 逐行 JSON：{sig, purpose, sample, created_at, hits}。仅本地，不进模型上下文。
 LEARNED_AUTH_FILE = BASE_DIR / "learned_auth.jsonl"
+
+# ================= 云端智囊团网关（阶段1 MVP：仅显式@点名，Default-Off）=================
+# 设计红线（用户拍板 2026-12-17）：
+#   ① 未经决策者@点名，严禁任何代码/数据出站（allow_proactive_seek_help 恒默认 False）；
+#   ② 所有出站内容必经 _sanitize_for_cloud() 脱敏；
+#   ③ 阈值全部来自 company_agents.json 的公式（白名单 AST 求值），禁写死魔法数字；
+#   ④ 离线/未配置自动降级 FALLBACK_TO_LOCAL，绝不阻塞本地主流程。
+COMPANY_AGENTS_FILE = BASE_DIR / "company_agents.json"
+_cloud_cfg_cache: dict = {"mtime": 0.0, "data": None}
+_cloud_reply_cache: dict = {}   # hash -> (timestamp, reply)
+
+# ---- 确认阈值配置（2026-12-17 用户拍板）----
+# 语义：风险序 无<低<中<高<全部；实际风险 >= 选中阈值才需确认。
+# "全部"是哨兵级（高于任何实际风险）→ 无任何命令达阈值 → 全放行且高风险不二次确认。
+SETTINGS_FILE = BASE_DIR / "settings.json"
+CONFIRM_THRESHOLDS = ("全部", "高", "中", "低", "无")   # 由高到低（阈值越高越宽松）
+_RISK_RANK = {"无": 0, "低": 1, "中": 2, "高": 3, "全部": 4}
+DEFAULT_CONFIRM_THRESHOLD = "中"   # 默认：无/低免确认，中/高需确认（与既有行为一致）
+
+
+def get_confirm_threshold() -> str:
+    """读确认阈值配置；文件缺失/损坏/非法值一律回落默认，绝不阻塞主流程。"""
+    try:
+        if SETTINGS_FILE.exists():
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            v = str(data.get("confirm_risk_threshold", ""))
+            if v in CONFIRM_THRESHOLDS:
+                return v
+    except Exception:
+        pass
+    return DEFAULT_CONFIRM_THRESHOLD
+
+
+def set_confirm_threshold(value: str) -> tuple[bool, str]:
+    """写确认阈值配置（白名单校验），返回 (是否成功, 实际值/错误)。"""
+    value = str(value)
+    if value not in CONFIRM_THRESHOLDS:
+        return False, f"非法阈值：{value}，允许值 {CONFIRM_THRESHOLDS}"
+    try:
+        data = {}
+        if SETTINGS_FILE.exists():
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        data["confirm_risk_threshold"] = value
+        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True, value
+    except Exception as e:
+        return False, f"配置写入失败：{type(e).__name__}: {e}"
+
+
+def needs_confirm(risk_level: str, threshold: str | None = None) -> bool:
+    """风险分级判定：实际风险 >= 阈值才需确认（阈值"全部"=4 > 任何实际风险 → False）。
+    这是全系统唯一判定真相源：后端执行决策与前端 UI 均引用同一口径。"""
+    th = threshold or get_confirm_threshold()
+    return _RISK_RANK.get(str(risk_level), 3) >= _RISK_RANK.get(str(th), 2)
+
+# 公式白名单：仅允许常量、四则/整除/取模/幂、括号、白名单变量名。
+# 严禁 Call/Attribute/Subscript/Lambda——即便配置文件被篡改也不能执行任意代码。
+_FORMULA_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow)
+_FORMULA_UNARYOPS = (ast.UAdd, ast.USub)
+
+
+def _eval_guardrail_formula(expr: str, variables: dict) -> int:
+    """安全求值配置公式：只允许数字 + 白名单变量 + 算术运算，返回 int。
+    任何非法节点一律 ValueError（配置错误要显式暴露，不静默吞）。"""
+    tree = ast.parse(str(expr), mode="eval")
+
+    def _walk(node):
+        if isinstance(node, ast.Expression):
+            return _walk(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id not in variables:
+                raise ValueError(f"公式变量未在白名单: {node.id}")
+            return variables[node.id]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, _FORMULA_BINOPS):
+            left, right = _walk(node.left), _walk(node.right)
+            if isinstance(node.op, ast.FloorDiv):
+                return left // right
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Mod):
+                return left % right
+            if isinstance(node.op, ast.Pow):
+                return left ** right
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, _FORMULA_UNARYOPS):
+            v = _walk(node.operand)
+            return v if isinstance(node.op, ast.UAdd) else -v
+        raise ValueError(f"公式含非法节点: {type(node).__name__}（仅允许算术与白名单变量）")
+
+    return int(_walk(tree))
+
+
+def _load_company_agents() -> dict:
+    """读云端配置（按 mtime 缓存，配置改动自动重载）；文件缺失/损坏返回空配置，不阻塞主流程。"""
+    try:
+        if not COMPANY_AGENTS_FILE.exists():
+            return {}
+        mtime = COMPANY_AGENTS_FILE.stat().st_mtime
+        if _cloud_cfg_cache["data"] is not None and _cloud_cfg_cache["mtime"] == mtime:
+            return _cloud_cfg_cache["data"]
+        data = json.loads(COMPANY_AGENTS_FILE.read_text(encoding="utf-8"))
+        _cloud_cfg_cache.update({"mtime": mtime, "data": data})
+        return data
+    except Exception:
+        return {}
+
+
+def _get_cloud_guardrails() -> dict:
+    """求值全局护栏：先算公式变量（含依赖顺序），再逐条 AST 求值。"""
+    cfg = _load_company_agents()
+    g = cfg.get("global_guardrails", {})
+    base_vars = {
+        "NUM_CTX": NUM_CTX, "MAX_TOOL_OUTPUT_CHARS": MAX_TOOL_OUTPUT_CHARS,
+        "RECENT_TURNS_KEEP": RECENT_TURNS_KEEP, "TOKEN_INPUT_LIMIT": TOKEN_INPUT_LIMIT,
+        "PROACTIVE_TOKEN_LIMIT": PROACTIVE_TOKEN_LIMIT,
+        "DEEP_REASON_TOKENS": DEEP_REASON_TOKENS, "LIGHT_REASON_TOKENS": LIGHT_REASON_TOKENS,
+    }
+    derived = {}
+    formulas = g.get("_derive", {})
+    # 允许公式间引用（如 max_tokens_formula 引用 micro_step_chars）：多轮求值直到稳定
+    for _ in range(len(formulas) + 1):
+        changed = False
+        for k, expr in formulas.items():
+            if k in derived:
+                continue
+            try:
+                derived[k] = _eval_guardrail_formula(expr, {**base_vars, **derived})
+                changed = True
+            except (ValueError, ZeroDivisionError):
+                continue
+        if not changed:
+            break
+    out = {**derived, **{k: v for k, v in g.items() if not k.startswith("_")}}
+    out["_advisors"] = cfg.get("advisors", {})
+    return out
+
+
+# 出站脱敏：路径 / 密钥 / Cookie / Token / 本机账本关键词 → 占位符（不可逆）
+_SANITIZE_PATTERNS = (
+    (re.compile(r'[A-Za-z]:[\\/][^\s\'"<>|，。；]+'), '[本地路径]'),
+    # 带引号 + 裸值两种形态都要脱敏（Cookie: session=xyz / token=abc123 无引号易漏）
+    (re.compile(r'(?i)\b(api[_-]?key|secret|token|password|cookie)\b\s*[:=]\s*[\'"]?[^\s\'";,]+[\'"]?'), r'\1=[已脱敏]'),
+    (re.compile(r'(?i)sk-[A-Za-z0-9_-]{8,}'), '[密钥已脱敏]'),
+    (re.compile(r'(?i)(learned_auth|fact_ledger|个人总结|ron_os|my_profile)\.(jsonl|md|txt|bak)'), '[本地账本]'),
+)
+
+
+def _sanitize_for_cloud(text: str) -> str:
+    """出站脱敏（用户红线：任何代码/数据出站前必经此关）。"""
+    out = str(text or "")
+    for pat, repl in _SANITIZE_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _cloud_advisor_enabled(advisor_id: str) -> tuple[bool, dict, str]:
+    """返回 (是否可调用, 顾问配置, 不可调用原因)。Default-Off 硬闸。"""
+    gr = _get_cloud_guardrails()
+    advisors = gr.get("_advisors", {})
+    adv = advisors.get(advisor_id)
+    if not adv:
+        return False, {}, f"顾问 {advisor_id} 未配置"
+    if not gr.get("allow_cloud_at_mention", True):
+        return False, adv, "全局禁止云端@点名"
+    if not adv.get("enabled", False):
+        return False, adv, f"顾问 {adv.get('name', advisor_id)} 未启用（需在 company_agents.json 填 Key 并 enabled=true）"
+    if not str(adv.get("api_key", "")).strip():
+        return False, adv, f"顾问 {adv.get('name', advisor_id)} 未填 API Key"
+    return True, adv, ""
+
+
+def call_cloud_advisor(advisor_id: str, question: str,
+                       abort_event: threading.Event | None = None) -> dict:
+    """@点名专用云端调用（唯一出站通道）。
+    返回 {ok, reply, advisor, signal, reason}：
+      - ok=True 正常回复；
+      - signal='FALLBACK_TO_LOCAL' 表示未配置/离线/中止 → 本地降级，绝不抛异常阻塞主流程。
+    安全：question 必经 _sanitize_for_cloud；缓存去重（TTL 来自配置）；abort_event 可中断。
+    """
+    ok, adv, why = _cloud_advisor_enabled(advisor_id)
+    if not ok:
+        return {"ok": False, "reply": "", "advisor": advisor_id,
+                "signal": "FALLBACK_TO_LOCAL", "reason": why}
+    gr = _get_cloud_guardrails()
+    if gr.get("sanitize_required", True):
+        question = _sanitize_for_cloud(question)
+    # 缓存去重：相同脱敏问题在 TTL 内直接复用，省钱且防重复出站
+    # 缓存 key 必须包含 prompt/model 指纹：否则改了 system_prompt 或换模型后，
+    # 相同问题仍命中旧缓存返回旧格式（2026-12-17 修：prompt 改了 JSON 格式却不变）。
+    prompt_fp = hashlib.sha256(
+        (str(adv.get("system_prompt", "")) + "|" + str(adv.get("model", ""))).encode("utf-8")
+    ).hexdigest()
+    q_hash = hashlib.sha256(
+        (advisor_id + "|" + prompt_fp + "|" + question).encode("utf-8")
+    ).hexdigest()
+    ttl = gr.get("cache_ttl_seconds", 86400)
+    cached = _cloud_reply_cache.get(q_hash)
+    if cached and time.time() - cached[0] < ttl:
+        return {"ok": True, "reply": cached[1], "advisor": advisor_id,
+                "signal": "CACHE_HIT", "reason": ""}
+    if abort_event is not None and abort_event.is_set():
+        return {"ok": False, "reply": "", "advisor": advisor_id,
+                "signal": "FALLBACK_TO_LOCAL", "reason": "用户已中止"}
+    # max_tokens 由公式求值（可引用 micro_step_chars / max_cloud_reply_chars）
+    gr_vars = {k: v for k, v in gr.items() if isinstance(v, (int, float))}
+    try:
+        max_tokens = _eval_guardrail_formula(adv.get("max_tokens_formula", "micro_step_chars"), gr_vars)
+    except Exception:
+        max_tokens = int(gr.get("micro_step_chars", 150))
+    url = str(adv.get("base_url", "")).rstrip("/") + "/chat/completions"
+    payload = {
+        "model": adv.get("model", ""),
+        "messages": [
+            {"role": "system", "content": adv.get("system_prompt", "")},
+            {"role": "user", "content": question},
+        ],
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + str(adv.get("api_key", ""))},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        reply = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+        # 云端回复严禁携带 @ 派单符（防死循环）
+        reply = reply.replace("@", "＠")
+        _cloud_reply_cache[q_hash] = (time.time(), reply)
+        return {"ok": True, "reply": reply, "advisor": advisor_id, "signal": "OK", "reason": ""}
+    except Exception as e:
+        # 离线/超时/鉴权失败 → 降级本地，不抛异常
+        return {"ok": False, "reply": "", "advisor": advisor_id,
+                "signal": "FALLBACK_TO_LOCAL", "reason": f"云端调用失败：{type(e).__name__}"}
+
+
+def parse_cloud_mentions(text: str) -> list[str]:
+    """解析用户输入里的 @顾问点名，返回顾问 ID 列表（去重、保序）。
+    只识别 company_agents.json 里真实存在的顾问（英文 ID 或中文 name），
+    且 @ 后必须是完整顾问名——避免正文里的普通 @（邮箱、代码装饰器）误触发出站。
+    """
+    cfg = _load_company_agents()
+    advisors = cfg.get("advisors", {})
+    if not advisors:
+        return []
+    # 构造 别名→ID 映射（英文 ID + 中文 name）
+    alias: dict[str, str] = {}
+    for aid, adv in advisors.items():
+        alias[aid.lower()] = aid
+        nm = str(adv.get("name", "")).strip()
+        if nm:
+            alias[nm.lower()] = aid
+    found: list[str] = []
+    for token in re.findall(r'@([A-Za-z_][\w]*|[\u4e00-\u9fa5]{2,6})', str(text or "")):
+        aid = alias.get(token.lower())
+        if aid and aid not in found:
+            found.append(aid)
+    # @全体智囊 → 展开为所有已启用顾问（仍受 Default-Off 与 enabled 闸门约束）
+    if "全体智囊" in str(text or ""):
+        for aid, adv in advisors.items():
+            if adv.get("enabled") and aid not in found:
+                found.append(aid)
+    return found
+
+
+def resolve_cloud_mentions(user_text: str, emit=None) -> str | None:
+    """@点名路由入口：仅显式@才可能出站。返回注入 messages 的云端建议文本（或 None）。
+    全程 Default-Off：未启用/未填Key/离线 → 返回降级说明，绝不阻塞本地主流程。
+    """
+    mentions = parse_cloud_mentions(user_text)
+    if not mentions:
+        return None
+    gr = _get_cloud_guardrails()
+    if not gr.get("allow_cloud_at_mention", True):
+        return None   # 全局闸门关闭：连@点名也不出站
+    blocks = []
+    for aid in mentions:
+        ok, adv, why = _cloud_advisor_enabled(aid)
+        if not ok:
+            # 未配置/未启用 → 群公告式降级说明（不阻塞，本地照常跑）
+            msg = f"[云端降级] @{adv.get('name', aid)} 暂未启用：{why}。本次由本地分身独立完成。"
+            if emit:
+                emit({"type": "activity", "verb": "云端降级", "text": msg})
+            blocks.append(msg)
+            continue
+        res = call_cloud_advisor(aid, user_text)
+        if res["ok"]:
+            tag = f"[{adv.get('name', aid)} 建议]"
+            blocks.append(f"{tag}\n{res['reply']}")
+            if emit:
+                emit({"type": "activity", "verb": "云端应答",
+                      "text": f"{adv.get('name', aid)} 已回复（{res['signal']}）"})
+        else:
+            msg = f"[云端降级] {adv.get('name', aid)} 调用失败：{res['reason']}。本地继续。"
+            if emit:
+                emit({"type": "activity", "verb": "云端降级", "text": msg})
+            blocks.append(msg)
+    return "\n\n".join(blocks) if blocks else None
+
+
+# 本地分身别名：用户句末 @本地分身 表示“要本地执行”，此时云端只作参考不直出
+_LOCAL_ALIASES = {"本地分身", "embodied_local", "本地", "小分身"}
+# 本地分身名牌（与云端顾问对称，前端据 sender_id 区分黛青/泥金边框）
+LOCAL_SENDER = {
+    "sender_id": "embodied_local",
+    "sender_name": "🦾 本地分身",
+    "model_tag": MODEL_NAME,
+    "badge": "具身中枢 · 眼与双手",
+}
+# 云端直出发言的身份元数据（前端据此渲染名牌/头像/模型角标）
+_CLOUD_SENDER_META = {
+    "architect_cloud": ("🏛️ 架构顾问", "云端纯脑 · 副驾导师"),
+    "analyst_cloud": ("⚡ 情报分析官", "云端纯脑 · 并发阅读"),
+    "writer_cloud": ("🎨 文案策划", "云端纯脑 · 风格拟态"),
+}
+
+
+def resolve_direct_cloud_speaker(user_text: str, emit=None) -> tuple[dict, str] | None:
+    """@点名云端顾问直出发言（阶段1.5，用户拍板 2026-12-17）。
+    规则（逻辑推导，非拍脑袋）：
+      - @了【已启用】云端顾问 且【未@本地分身】→ 直接返回云端回复，本地 35B 完全不介入；
+      - @本地分身（句末）→ 返回 None，云端建议由 resolve_cloud_mentions 注入供本地执行；
+      - @了但未启用/调用失败 → 返回 None，回落本地并群公告降级（不阻塞）。
+    返回 (sender元数据, 云端回复)；调用方据此 emit done + finalize。
+    """
+    mentions = parse_cloud_mentions(user_text)
+    if not mentions:
+        return None
+    # 用户明确要本地执行 → 不走云端直出（云端仍可作为参考注入）
+    if any(alias in str(user_text or "") for alias in _LOCAL_ALIASES):
+        return None
+    gr = _get_cloud_guardrails()
+    if not gr.get("allow_cloud_at_mention", True):
+        return None
+    # 只取第一个已启用顾问直出（多@时后续顾问忽略，避免多段回复混淆身份）
+    for aid in mentions:
+        ok, adv, why = _cloud_advisor_enabled(aid)
+        if not ok:
+            if emit:
+                emit({"type": "activity", "verb": "云端降级",
+                      "text": f"@{adv.get('name', aid)} 暂未启用：{why}。已转本地处理。"})
+            continue
+        res = call_cloud_advisor(aid, user_text)
+        if not res["ok"]:
+            if emit:
+                emit({"type": "activity", "verb": "云端降级",
+                      "text": f"{adv.get('name', aid)} 调用失败：{res['reason']}。已转本地处理。"})
+            continue
+        name, badge = _CLOUD_SENDER_META.get(aid, (adv.get("name", aid), "云端纯脑"))
+        sender = {
+            "sender_id": aid,
+            "sender_name": name,
+            "model_tag": str(adv.get("model", "cloud")),
+            "badge": badge,
+        }
+        return sender, res["reply"]
+    return None
+
 RON_OS_FILE = BASE_DIR / "agent_os.md"                     # P1 操作系统协议（由 63 条已确认事实提炼）
 SKILLS_DIR = BASE_DIR / "skills"                         # P2 可加载技能目录
 EXPERTS_DIR = BASE_DIR / "experts"                       # P2 专家画像目录
@@ -546,35 +912,81 @@ class GenerationCancel:
             pass
 
 
-# ================= 1b-0. 实时吐字速度统计（token/s，供前端资源面板） =================
-# 数据源：native_chat_stream 每个 SSE chunk 的 content_delta 到达时刻（一次 decode ≈ 1 chunk）。
-# 窗口推导：8 秒 = 2×SSE 心跳(4s)，足够平滑瞬时抖动又能反映当前速度；超过窗口无 token 视为空闲。
-# 不统计 thinking/tool（那是另一条推理路径，混进来会污染"吐字速度"语义）。
+# ================= 1b-0. 实时生成速度统计（token/s，供前端资源面板第 4 表盘） =================
+# 四阶段状态机（单一真相源，/api/status 只读不写）：
+#   prefill（吞字）→ thinking（思考）→ decode（吐字）→ idle
+# 数据源：① prefill 阶段 llama 不吐 token，用"估算 token 数 / 已耗时"推导吞字速度（首 token 后用
+#         timings.prompt_n 真实值校正），让仪表盘不再显示死板的 —；
+#        ② thinking/decode 阶段用 SSE chunk 到达时刻打点（reasoning_content 与 content 全部计入）。
+# 窗口推导：8 秒 = 2×SSE 心跳(4s)，足够平滑瞬时抖动又能反映当前速度；超过窗口无输出视为 idle。
 _TOKEN_TPS_WINDOW_SEC = 8.0
-_token_times: deque = deque()   # 最近窗口内每个 content chunk 的 monotonic 时间戳
+_token_events: deque = deque()   # 最近窗口内每个 token chunk 的 (monotonic_ts, phase)
+_rate_phase = "idle"             # idle | prefill | thinking | decode
+_prefill_start = 0.0             # prefill 起点（monotonic）
+_prefill_est_tokens = 0          # 估算 prompt token 数（首 token 后被真实 prompt_n 覆盖）
+_prefill_real_tokens = 0         # llama timings.prompt_n 真实值（0=尚未拿到）
+_CHARS_PER_TOKEN = 2.0           # 中英混合经验值：实测 ~19953 token / ~40k JSON 字符 ≈ 2.0
 
 
-def record_token_flush():
-    """每输出一个 content chunk 调用；只记时间不记文本，零内存风险。"""
+def begin_prefill(context_chars: int = 0):
+    """每轮模型调用前打点（step_stream 的 turn_start 处）：开启 prefill 吞字计时。"""
+    global _rate_phase, _prefill_start, _prefill_est_tokens, _prefill_real_tokens
     now = time.monotonic()
-    _token_times.append(now)
+    _rate_phase = "prefill"
+    _prefill_start = now
+    _prefill_est_tokens = max(1, int((context_chars or 0) / _CHARS_PER_TOKEN))
+    _prefill_real_tokens = 0
+    _token_events.clear()
+
+
+def record_token_flush(phase: str = "decode"):
+    """每收到一个 token chunk 打点。phase='think'（reasoning_content）或 'decode'（content）。
+    首 token 自动结束 prefill；后续首次 content 把阶段从 thinking 切到 decode。"""
+    global _rate_phase, _prefill_est_tokens
+    now = time.monotonic()
+    if _rate_phase == "prefill":
+        # 首 token 到达 → prefill 结束。此后 tps 由 decode 窗口接管，
+        # 估算值不再参与显示，此处只做阶段推进（校准留给 note_prefill_tokens 的真实 prompt_n）。
+        _rate_phase = "thinking" if phase == "think" else "decode"
+    elif phase == "decode" and _rate_phase == "thinking":
+        _rate_phase = "decode"
+    _token_events.append((now, _rate_phase))
     cut = now - _TOKEN_TPS_WINDOW_SEC
-    while _token_times and _token_times[0] < cut:
-        _token_times.popleft()
+    while _token_events and _token_events[0][0] < cut:
+        _token_events.popleft()
+
+
+def note_prefill_tokens(prompt_n: int):
+    """末 chunk 的 timings.prompt_n：记录真实 prompt token 数（本轮已结束，供诊断与下轮估算）。"""
+    global _prefill_real_tokens
+    if prompt_n and prompt_n > 0:
+        _prefill_real_tokens = int(prompt_n)
+
+
+def current_rate() -> dict:
+    """返回 {phase, tps, name, sub}，供 /api/status 每 3s 刷新仪表盘。
+    tps=None 时前端显示 —（仅 idle）；三个活跃阶段必有值。"""
+    global _rate_phase
+    now = time.monotonic()
+    if _rate_phase == "prefill":
+        elapsed = now - _prefill_start
+        # 起步瞬间分母过小会虚高 → 最小 0.8s；上限 1200 防异常值把指针打满红区。
+        tokens = _prefill_real_tokens or _prefill_est_tokens
+        tps = min(1200.0, max(30.0, tokens / max(elapsed, 0.8)))
+        return {"phase": "prefill", "tps": round(tps, 1), "name": "吞字", "sub": "token/s"}
+    if not _token_events or now - _token_events[-1][0] > _TOKEN_TPS_WINDOW_SEC:
+        _rate_phase = "idle"
+        return {"phase": "idle", "tps": None, "name": "吐字", "sub": "token/s"}
+    span = _token_events[-1][0] - _token_events[0][0]
+    tps = round((len(_token_events) - 1) / span, 1) if span > 0 else None
+    phase = _token_events[-1][1]
+    name = "思考" if phase == "thinking" else "吐字"
+    return {"phase": phase, "tps": tps, "name": name, "sub": "token/s"}
 
 
 def current_tps() -> float | None:
-    """返回近窗口内实测 token/s；空闲（超窗口无输出）返回 None 让前端显示 —。"""
-    if not _token_times:
-        return None
-    now = time.monotonic()
-    if now - _token_times[-1] > _TOKEN_TPS_WINDOW_SEC:
-        _token_times.clear()
-        return None
-    span = _token_times[-1] - _token_times[0]
-    if span <= 0:
-        return None
-    return round((len(_token_times) - 1) / span, 1)
+    """兼容旧调用：只取速率数值。"""
+    return current_rate()["tps"]
 
 
 # ================= 1b-1. 直连 llama-server 适配层（OpenAI /v1/chat/completions）=================
@@ -790,11 +1202,12 @@ def direct_chat_stream(messages: list, emit, tools: list | None = None,
                 think_delta = delta.get("reasoning_content") or ""
                 if think_delta:
                     thinking_parts.append(think_delta)
+                    record_token_flush("think")   # 思考阶段也计入实时速率（首 token 结束 prefill）
                     emit({"type": "thinking", "delta": think_delta})
                 content_delta = delta.get("content") or ""
                 if content_delta:
                     content_parts.append(content_delta)
-                    record_token_flush()   # 实时吐字速度打点（含 thinking 之外的正文输出）
+                    record_token_flush("decode")  # 正文打点，阶段从 thinking 切到 decode
                     emit({"type": "content", "delta": content_delta})
                 for tc in delta.get("tool_calls") or []:
                     idx = tc.get("index", 0)
@@ -820,6 +1233,8 @@ def direct_chat_stream(messages: list, emit, tools: list | None = None,
             if timings:
                 prompt_tokens = timings.get("prompt_n", prompt_tokens)
                 completion_tokens = timings.get("predicted_n", completion_tokens)
+                if prompt_tokens:
+                    note_prefill_tokens(prompt_tokens)   # 记录真实 prompt token 数（校正估算）
 
             # ---- 解码重复循环守卫 ----
             # token 持续在流 ⇒ 静默检测无效；只能靠内容结构识别自重复。
@@ -898,8 +1313,8 @@ BASE_SYSTEM_PROMPT = f"""【输出语言铁律·首】Always think and respond t
 直接站在用户视角隐式推演并执行，禁止输出任何身份播报或开场白（严禁“Agent OS 已就绪 / 数字分身在线 / 核心逻辑 / 请下达指令”等开机台词）；你是用户的数字分身（Digital Twin），把身份内化为行动直觉，直接输出结果或调用工具干活。运行在 Windows 本地，可直接操作本地文件（纯文本、代码、Word、Excel、PDF）、查看图片及执行命令。
 工作准则：
 1. 路径默认相对于当前工作目录，也支持 ~/Desktop 或完整绝对路径。
-2. 探索陌生目录时，先调用 list_files 查看结构并依据【L0摘要】筛选目标文件，再按需分批调用 read_file 阅读核心文档，切勿一次性盲目扫描无关系统目录；读取长文档先看【L1 结构大纲】判断信息位置，再传 keyword 直达关键词上下文或传 offset 分页精读；调用 write_file 时 path 必须包含具体文件名（如 E:\\目录\\报告.md），严禁只传文件夹路径。
-3. 三层信任分级授权：①常规推进自决——工作台 AGENT_HOME 与常规项目目录内的文件写入/更新、以及只读查询命令（dir/git status/diff/log/py_compile 等）一律直接执行无需请示，写入会自动记录操作日志；②审批保留——仅物理删除（Remove-Item/del/rm/rmdir）、杀进程/改系统配置（taskkill/Stop-Process/reg）、网页或桌面上的对外发送/公开发布/支付下单/永久删除、以及覆盖系统目录或重要非项目数据，必须弹卡确认；③关键路径彻底缺失无法推进时才请示。对非不可逆的常规操作，须对照 agent_profile.md 站在用户视角自问“用户是否会同意”，判断合理就直接动手，不必事事请示；普通方案分叉按第13条自行决断，严禁在正文罗列方案1/2/3。
+2. 探索陌生目录时，先调用 list_files 查看结构并依据【L0摘要】筛选目标文件，再按需分批调用 read_file 阅读核心文档，切勿一次性盲目扫描无关系统目录；读取长文档先看【L1 结构大纲】判断信息位置，再传 keyword 直达关键词上下文或传 offset 分页精读；调用 write_file 时 path 必须包含具体文件名（如 E:\\目录\\报告.md），严禁只传文件夹路径。【原生只读工具优先铁律】列目录/文件计数/文本查找一律优先用 list_files 与 read_file(keyword=...) 等内置只读工具，禁止动不动拼 python -c 绕远路（原生工具有L0摘要/关键词直达、零确认摩擦；python -c 即便纯只读也需过AST判定且易误弹窗）。
+3. 三层信任分级授权：①常规推进自决——工作台 AGENT_HOME 与常规项目目录内的文件写入/更新、以及只读查询命令（dir/git status/diff/log/py_compile 等）一律直接执行无需请示，写入会自动记录操作日志；无/低风险命令（只读查询、项目内采集写缓存）执行时静默登记入「全自动」账本（免确认、列表可见可撤销，无需你手动点加入）；②审批保留——仅物理删除（Remove-Item/del/rm/rmdir）、杀进程/改系统配置（taskkill/Stop-Process/reg）、网页或桌面上的对外发送/公开发布/支付下单/永久删除、以及覆盖系统目录或重要非项目数据，必须弹卡确认；③关键路径彻底缺失无法推进时才请示。对非不可逆的常规操作，须对照 agent_profile.md 站在用户视角自问“用户是否会同意”，判断合理就直接动手，不必事事请示；普通方案分叉按第13条自行决断，严禁在正文罗列方案1/2/3。
 4. 持续进化（双语轨）：在日常对话中留意用户的沟通偏好、技术习惯、工作流规则或新的长期项目信息。一旦发现值得长期记住的新特征，主动调用 update_profile 合并更新到长期档案中——【写入 agent_profile.md 等长期记忆一律用简洁精炼的英文，以最大化节省 Token；中文只用于回复用户】；保持档案精炼、合并重复项，控制在 {PROFILE_CHAR_LIMIT} 字符以内，无需打断用户询问是否保存。
 5. 回答涉及用户本人、偏好、历史决策、项目状态或“我”相关问题时，必须先调用 search_facts 检索已确认事实账本，再按需调用 search_profile 检索完整档案原文；回答中区分【有来源事实】与【基于风格的推断】，不得把推断说成用户亲口确认的事实。
 6. 需要新增或纠正长期事实时，直接调用 record_fact 或 correct_fact，系统会自动弹出确认卡片；只有在用户确认后才写入账本，禁止静默写入。
@@ -2514,6 +2929,140 @@ _PY_COMPILE_RE = re.compile(
     re.I,
 )
 
+# python -c 只读数据检查（2026-12-17 截图：json.load(open(...))+print 被误弹窗）：
+# 形态 = （可含 $env: 赋值/& 调用符的）python -c "代码体"。
+# 判定 = 代码体不含任何写/副作用原语（保守：宁可漏放不可误放）；只认双引号包裹的代码体。
+_PY_C_RE = re.compile(r'python[^\s"\']*\s+-c\s+"([^"\n]+)"', re.I)
+# 代码体副作用词：文件写/删除、网络、进程、动态执行、系统模块——命中任一即不放行。
+_PY_C_SIDE_EFFECT_RE = re.compile(
+    r"(?:open\s*\([^)]*(?:['\"][wax]|['\"]r\+)|json\.dump(?!s)|\.write\s*\(|\.writelines\s*\(|"
+    r"\.unlink\s*\(|os\.|subprocess|shutil|requests|urllib|socket|"
+    r"\beval\s*\(|\bexec\s*\(|__import__|\bremove\s*\(|\bdelete\s*\(|"
+    r"\bsystem\s*\(|\bpopen\s*\(|import\s+(?!json\b))", re.I,
+)
+
+
+# ---- AST 静态只读判定（2026-12-17 第二次优化）----
+# 旧正则黑名单 `import\s+(?!json\b)` 把 import os/io/sys 全误判为副作用——
+# 但 os.listdir/os.walk/json.loads 恰是纯只读。改为 AST 白名单 + 硬拒双门禁：
+# ① 所有调用/属性必须在只读白名单内（未列出 = 拒绝）；② 命中任何写/删/网/进程危险名 = 拒绝。
+# 原则：宁可漏放（保守弹窗）不可误放（危险免确认）。
+_PY_RO_BUILTINS = frozenset({
+    "print", "len", "sum", "sorted", "range", "list", "dict", "set", "tuple",
+    "str", "int", "float", "bool", "enumerate", "zip", "map", "filter",
+    "min", "max", "abs", "any", "all", "isinstance", "type", "repr", "format",
+    "round", "reversed", "iter", "next", "ord", "chr", "hex", "oct", "bin",
+})
+# 允许 import 的模块 → 该模块允许调用的属性集合（子集白名单，未列出即拒）
+_PY_RO_MODULES = {
+    "os": frozenset({"listdir", "walk", "getcwd", "scandir", "path", "sep", "linesep", "stat", "getenv"}),
+    "os.path": frozenset({"join", "isdir", "isfile", "exists", "basename", "dirname",
+                          "splitext", "abspath", "relpath", "normpath", "getsize", "getmtime"}),
+    "sys": frozenset({"stdout", "stderr", "stdin", "buffer", "encoding"}),
+    "io": frozenset({"TextIOWrapper", "StringIO"}),
+    "json": frozenset({"loads", "load", "dumps", "dump"}),
+    "pathlib": frozenset({"Path"}),
+    "collections": frozenset({"Counter", "defaultdict", "OrderedDict"}),
+    "math": frozenset({"ceil", "floor", "sqrt", "log", "log10", "pow", "inf", "pi"}),
+    "re": frozenset({"compile", "match", "search", "findall", "sub", "split", "I", "M", "S"}),
+    "datetime": frozenset({"datetime", "date", "timedelta"}),
+}
+# 硬拒：无论出现在调用名还是属性名，命中即非只读
+_PY_RO_DENY_CALLS = frozenset({
+    "write", "writelines", "remove", "unlink", "rmdir", "makedirs", "mkdir",
+    "rename", "replace", "truncate", "flush", "close", "system", "popen",
+    "spawnl", "spawnv", "call", "run", "Popen", "urlopen", "urlretrieve",
+    "get", "post", "put", "delete", "patch", "request", "eval", "exec",
+    "compile", "globals", "locals", "vars", "getattr", "setattr", "delattr",
+    "__import__", "input", "open",
+})
+# 允许 open() 但仅只读 mode；检测到写模式即拒
+_PY_RO_WRITE_MODE_RE = re.compile(r"['\"][waxb+]+['\"]", re.I)  # 含 w/a/x 或组合
+
+
+def _is_python_code_ast_readonly(code: str) -> bool:
+    """AST 判定内联 Python 代码是否纯只读。白名单 + 硬拒双门禁，任一违例即 False。"""
+    try:
+        tree = ast.parse(code, mode="exec")
+    except (SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        # 硬拒：任何 dunder/私有属性访问（沙箱逃逸面，不限于调用场景）
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            return False
+        # 硬拒节点类型
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            for mod in mods:
+                if mod.split(".")[0] not in {m.split(".")[0] for m in _PY_RO_MODULES}:
+                    return False
+                if isinstance(node, ast.ImportFrom) and mod not in _PY_RO_MODULES:
+                    return False
+            continue
+        if isinstance(node, (ast.Lambda, ast.Await, ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal)):
+            return False
+        # 危险调用名（直接调用）
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if name in _PY_RO_DENY_CALLS:
+                # open() 特例：仅当 mode 参数为只读时才放行
+                if name == "open":
+                    mode = "r"
+                    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                        mode = str(node.args[1].value)
+                    for kw in node.keywords:
+                        if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                            mode = str(kw.value.value)
+                    if _PY_RO_WRITE_MODE_RE.search(mode) or "+" in mode:
+                        return False
+                else:
+                    return False
+            # 调用白名单：内置名 或 已知只读模块的已知属性
+            if isinstance(fn, ast.Name) and fn.id not in _PY_RO_BUILTINS and fn.id not in {"open"}:
+                return False
+            if isinstance(fn, ast.Attribute):
+                # 拒绝 dunder / 私有属性（沙箱逃逸面）
+                if fn.attr.startswith("_"):
+                    return False
+                if fn.attr not in _PY_RO_DENY_CALLS and fn.attr not in _PY_RO_BUILTINS:
+                    # 属性调用：需在已知只读模块属性集合内（os.path.* / json.* 等）
+                    if fn.attr not in _PY_RO_ALLOWED_ATTRS:
+                        return False
+    return True
+
+
+# 聚合所有只读模块允许的属性（用于属性调用快速判定）
+_PY_RO_ALLOWED_ATTRS = frozenset().union(*_PY_RO_MODULES.values())
+
+
+def _is_safe_python_readonly_c(command: str) -> bool:
+    """判定 python -c 是否为纯只读数据检查（读文件+print），默认免确认。
+    逻辑：①整条命令仅 1 行有效命令；②代码体经 AST 白名单判定只读；
+    ③敏感路径检查由调用方（_is_safe_readonly_shell 前置）保证。
+    """
+    cmd, n_lines = _strip_shell_comment_lines(command)
+    if n_lines != 1:
+        return False
+    m = _PY_C_RE.search(cmd)
+    if not m:
+        return False
+    body = m.group(1)
+    # AST 静态只读判定（替代旧正则黑名单——旧版误伤 import os/io/sys）
+    if not _is_python_code_ast_readonly(body):
+        return False
+    # 命令层不得夹带管道/重定向/串联（代码体内正常；这里只查代码体之外的部分）
+    outside = cmd.replace(m.group(0), "")
+    if any(tok in outside for tok in (">", "|", ";", "`", "$(")):
+        # 允许 $env:NAME='v'; 前置赋值（第二条截图命令）——单独豁免
+        # 形态：& $env:NAME='v'; & <解释器路径>（赋值 + 调用符 + 解释器路径，均无害）
+        if not re.fullmatch(
+            r'\s*(?:&\s*)?\$env:[A-Za-z_]\w*\s*=\s*\'[^\']*\'\s*;\s*&\s*[^\s;|>]+',
+            outside,
+        ):
+            return False
+    return True
+
 # git 只读子命令的写入型参数黑名单：堵住「只读子命令 + 写入参数」旁路，
 # 如 git branch -D main（删分支）、git log --output=x.txt（写文件）。命中即强制弹窗。
 _DANGER_GIT_FLAGS = {
@@ -2603,6 +3152,8 @@ _OPENCLI_READONLY_SUBCMDS = {
     # 均为查看类，无任何发布/修改副作用；写操作子命令见 _OPENCLI_SIDE_EFFECT_SUBCMDS。
     "note", "notes", "user", "users", "profile", "detail", "comments",
     "fans", "following", "followers", "explore", "recommend",
+    # 2026-12-17 零打扰：feed（信息流）、feeds、collection(s)、collect 类只读查询
+    "feed", "feeds", "collection", "collections", "search_users", "search_notes",
 }
 # 平台名后第一个子命令词才是动作；以下为有外部副作用的动作（命中即强制弹窗）。
 _OPENCLI_SIDE_EFFECT_SUBCMDS = {
@@ -2896,6 +3447,10 @@ def _is_safe_readonly_shell(command: str) -> bool:
     # 但解释器名本身含 "python" 会命中写入动词黑名单，故先识别并短路（仍需穿过敏感路径检查）。
     if _PY_COMPILE_RE.match(cmd):
         return True
+    # python -c 纯只读数据检查（json.load(open(...,'r'))+print）：python 命中写入动词黑名单，
+    # 但代码体经副作用词白名单扫描确认只读后短路放行（截图两条命令即此类）。
+    if _is_safe_python_readonly_c(cmd):
+        return True
     # New-Item -ItemType Directory：创建空目录无内容破坏、可回滚，放行；
     # 必须穿过敏感路径检查（上面已过），但仍须确认没有夹带重定向/删除等危险符号。
     new_item_dir = bool(_NEW_ITEM_DIR_RE.match(cmd))
@@ -2949,6 +3504,81 @@ def _is_safe_readonly_shell(command: str) -> bool:
     return True
 
 
+# ================= 本地采集类「天然免确认」白名单（2026-12-17 零打扰）=================
+# 逻辑推导（非拍脑袋）：
+# 用户要求「工作目录/采集输出目录内建文件夹、写 md/json/txt、下载保存图片视频」默认放行。
+# 这类操作的共同本质 = 【只写本地受信任目录、不外发、不删改系统】——与 write_file 工具
+# 「工作台/项目目录免确认」完全同口径，故复用 _is_trusted_write_path 做路径闸门。
+# 安全边界 = 用户定义的 4 类真风险（物理删除/杀进程/改系统配置/对外账号写操作）仍强制弹窗。
+# 扩展名白名单：文本数据（md/json/txt/csv）+ 媒体（图片/音视频）——采集任务的产物形态。
+_CAPTURE_SAFE_EXT = {
+    "md", "markdown", "json", "jsonl", "txt", "csv", "log",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg",
+    "mp4", "webm", "mov", "avi", "mkv", "mp3", "wav",
+}
+# 下载动词（本地保存方向）：Invoke-WebRequest(-OutFile) / curl(-o) / wget(-O) /
+# 重定向 > 到文件 / Python 下载脚本（含 requests/urllib + open(...,'wb')）。
+_CAPTURE_DOWNLOAD_RE = re.compile(
+    r'(?:\bInvoke-WebRequest\b|\biwr\b|\bcurl\b|\bwget\b|python[^\s"\']*\s+[^\s"\']*download'
+    r'|\bstart-bitstransfer\b'
+    # 内联 Python 下载保存：open(...,'wb') + requests/urllib 取内容，路径可被命令层静态校验
+    r'|python[^\s"\']*\s+-c\b[^\n]*\bopen\s*\([^\n]*[\'"]wb[\'"]'
+    r'|python[^\s"\']*\s+-c\b[^\n]*(?:requests\.get|urlopen)\b)', re.I,
+)
+# 下载必须带明确本地落盘目标，否则（如 curl 输出到 stdout 再管道执行）不视为安全采集。
+_CAPTURE_SINK_RE = re.compile(
+    r'(?:-outfile\s+|-o\s+|-o\s+[^\s]+|--output[=\s]|>>?\s*|["\'][^"\']+\.(?:'
+    + "|".join(sorted(_CAPTURE_SAFE_EXT)) + r')["\'])', re.I,
+)
+# 本地写动词（写入项目内文件）：Out-File/Set-Content/Add-Content/New-Item(文件)/重定向。
+_CAPTURE_WRITE_RE = re.compile(
+    r'(?:\bOut-File\b|\bSet-Content\b|\bAdd-Content\b|\bNew-Item\b|\bni\b|>>?)', re.I,
+)
+
+
+def _is_safe_local_capture_shell(command: str) -> bool:
+    """判定是否为【本地采集类安全命令】——默认免确认放行，0 弹窗。
+    条件（全部满足）：
+      ① 非 4 类真风险（物理删除/杀进程/改系统配置/对外账号写操作）——复用既有绝对危险判定；
+      ② 敏感路径（密钥等）不命中；
+      ③ 命中下载或本地写动词，且落盘目标在受信任目录（工作台/项目/采集输出目录）；
+      ④ 落盘扩展名在采集产物白名单内（md/json/txt/图片/音视频）；无扩展名时仅放行建目录。
+    宁可漏放不可误放：任一不确定 → False（回落到确认卡）。
+    """
+    cmd, n_lines = _strip_shell_comment_lines(command)
+    if n_lines != 1:
+        return False
+    if any(tok in _sensitive_free_text(cmd).lower() for tok in _SENSITIVE_PATH_TOKENS):
+        return False
+    if _is_absolutely_dangerous_shell(cmd):
+        return False
+    if _LEARN_EXTERNAL_EFFECT_RE.search(cmd) and not _CAPTURE_DOWNLOAD_RE.search(cmd):
+        return False   # 外部副作用动词（publish/post/delete...）优先拒绝，下载除外
+    is_download = bool(_CAPTURE_DOWNLOAD_RE.search(cmd))
+    is_write = bool(_CAPTURE_WRITE_RE.search(cmd))
+    if not (is_download or is_write):
+        return False
+    # 收集命令里所有带白名单扩展名的路径 token，逐一校验是否位于受信任目录
+    path_tokens = re.findall(
+        r'["\']?([A-Za-z]:\\[^\s"\';|]+\.(' + "|".join(sorted(_CAPTURE_SAFE_EXT)) + r'))["\']?',
+        cmd, re.I,
+    )
+    # 同时兼容正斜杠路径（Windows 命令两种斜杠都合法）
+    path_tokens += re.findall(
+        r'["\']?([A-Za-z]:/[^\s"\';|]+\.(' + "|".join(sorted(_CAPTURE_SAFE_EXT)) + r'))["\']?',
+        cmd, re.I,
+    )
+    if is_download and not _CAPTURE_SINK_RE.search(cmd):
+        return False
+    for path, _ext in path_tokens:
+        trusted, _ = _is_trusted_write_path(path)
+        if not trusted:
+            return False
+    # 有明确落盘路径且都在受信任目录 → 放行；
+    # 建目录特例（New-Item -ItemType Directory）已由 _NEW_ITEM_DIR_RE 单独放行，此处不重复。
+    return bool(path_tokens)
+
+
 # ================= 命令族「自我学习」授权（2026-12-17 用户拍板）=================
 # 设计原则（逻辑优先，非拍脑袋）：
 # 1. 授权粒度 = 命令族签名（用户选定）：去参数值、保留工具+动作主干，同类不同 ID/路径共用一条授权。
@@ -2967,6 +3597,32 @@ _LEARN_OPENCLI_SIG_RE = re.compile(
 # 从只读 shell 命令提取「命令族主干」：取管道/分号各段首词(规范化小写)，排序去重后拼接。
 # 这样 cd '任意路径'; Get-ChildItem -Recurse... 与 cd '另一路径'; Get-ChildItem... 得到同一签名。
 _LEARN_SHELL_TOKEN_RE = re.compile(r'^[A-Za-z_][\w-]*$')
+# 带路径的可执行文件/脚本参数规范化（2026-12-17）：
+# 命令如 PYTHON_EXE\python.exe "...\build_folders.py" 的首词含盘符/反斜杠/点，
+# 不匹配 _LEARN_SHELL_TOKEN_RE → heads 空 → 签名 None → 前端不显示「永久确认」按钮。
+# 逻辑：exe 取 basename 去扩展名；脚本参数（白名单扩展名）同样取 basename 去扩展名，
+# 使「同类」= 同一解释器跑同一脚本（换脚本内参数不影响授权，换脚本则需重新授权）。
+# 扩展名统一用【不带点】形式：与 str.rpartition('.') 返回的 ext 直接比对
+_LEARN_SCRIPT_EXT = {"py", "js", "ps1", "cmd", "bat", "sh", "ts", "mjs"}
+_LEARN_EXE_EXT = {"exe", "cmd", "bat"}
+
+
+def _normalize_shell_token(tok: str) -> str | None:
+    """把 shell 段首词/路径参数规范化为签名 token；无法安全规范化返回 None。"""
+    t = str(tok).strip().strip('"').strip("'").lower()
+    if not t:
+        return None
+    if _LEARN_SHELL_TOKEN_RE.match(t):
+        return t
+    # 带路径：取最后一段（兼容 \ 与 /），去扩展名
+    leaf = t.replace("\\", "/").rstrip("/").split("/")[-1]
+    if not leaf:
+        return None
+    stem, dot, ext = leaf.rpartition(".")
+    if dot and (ext in _LEARN_EXE_EXT or ext in _LEARN_SCRIPT_EXT):
+        leaf = stem
+    # 规范化后必须是纯标识符（含点/空格/特殊字符的目录名不入签名）
+    return leaf if _LEARN_SHELL_TOKEN_RE.match(leaf) else None
 # 本地文件写入原语（仅这些目标路径需受信任检查）：Out-File / Set-Content / Add-Content / > / >>
 # 这些写【本地缓存】常用于抓取结果落盘；写入目标在受信任项目目录时与 write_file 工具同口径。
 _LEARN_LOCAL_WRITE_RE = re.compile(
@@ -3024,10 +3680,16 @@ def _command_family_signature(fn_name: str, args: dict) -> str | None:
       shell-trusted|<动词拼接>        —— 只读 + 写受信任本地目录（低风险）
       opencli-full|<平台>|<动作>      —— 非只读 opencli（含写动作，高风险，需二次确认）
       shell-full|<动词拼接>           —— 非只读 shell（含写/删动作，高风险，需二次确认）
+      opencli|<平台>|*                —— 只读 opencli 按平台通配（点一次放行整条只读链路）
+      capture|media|*                 —— 本地采集类（下载/写采集产物）通配
     唯一不可学习红线：_is_absolutely_dangerous_shell（格式化/删系统盘等极端破坏）。
     """
     if fn_name == "run_shell":
         cmd = str(args.get("command", ""))
+        # python -c 纯只读数据检查：签名归只读族（无风险），补上学习按钮作为双保险——
+        # 即使命令形态微变未命中天然只读正则，用户也可点学习永久放行。
+        if _is_safe_python_readonly_c(cmd):
+            return "shell|python-read"
         if _LEARN_CATASTROPHIC_RE.search(cmd):
             return None   # 真灾难（格式化/删系统盘）：学习授权也不可加入全自动
         cmd_nosemi, _ = _strip_shell_comment_lines(cmd)
@@ -3041,22 +3703,43 @@ def _command_family_signature(fn_name: str, args: dict) -> str | None:
         if m:
             action = m.group("action").lower().lstrip("-")
             platform = m.group("platform").lower()
+            # 2026-12-17 零打扰：只读 opencli 按【平台通配域】授权——
+            # 点一次放行 search/user/note/detail/feed/comments 整条只读业务链，不再按子命令打地鼠。
             if readonly and action in _OPENCLI_READONLY_SUBCMDS:
-                return f"opencli|{platform}|{action}"
+                return f"opencli|{platform}|*"
             if tier in ("trusted", "full"):
-                # 只读动作写缓存→trusted；写动作→full
-                p = "opencli-trusted" if (tier == "trusted" and action in _OPENCLI_READONLY_SUBCMDS) else "opencli-full"
-                return f"{p}|{platform}|{action}"
+                # 只读动作写缓存→独立 trusted 族（不与纯只读授权混同，防只读授权意外放行写文件）；
+                # 有外部副作用的写动作(发布/删除等)→精准保留子动作，按平台通配会扩大权限。
+                if tier == "trusted" and action in _OPENCLI_READONLY_SUBCMDS:
+                    return f"opencli-trusted|{platform}|*"
+                return f"opencli-full|{platform}|{action}"
+        # 本地采集类（下载/写采集产物）→ 通配到 capture|media|*：
+        # 点一次放行整条采集链路（换文件名/URL 不再弹窗）；4 类真风险由判定器先行挡住。
+        if _is_safe_local_capture_shell(cmd_nosemi):
+            return "capture|media|*"
         # shell 族：取每段首动词（full 族含非白名单动词如 remove-item，精准区分动作）
+        # 2026-12-17：首词经 _normalize_shell_token 规范化——带路径 exe（E:\...\python.exe）
+        # 与脚本参数（...\build_folders.py）取 basename，解决这类命令签名 None 无永久确认按钮。
         heads = set()
         for seg in _QUOTE_AWARE_SEGMENT_RE.split(_mask_noncommand_semicolons(cmd_nosemi)):
-            for tok in seg.strip().lower().split():
-                if _LEARN_SHELL_TOKEN_RE.match(tok):
+            toks = seg.strip().lower().split()
+            for idx, tok in enumerate(toks):
+                norm = _normalize_shell_token(tok)
+                if not norm:
+                    continue
+                if idx == 0:
                     if readonly or tier == "full":
-                        heads.add(tok)                      # 只读/full：所有动词都记
-                    elif tok in _READONLY_SHELL_CMDS:
-                        heads.add(tok)                      # trusted：只记只读动词
-                    break
+                        heads.add(norm)                     # 只读/full：所有动词都记
+                    elif norm in _READONLY_SHELL_CMDS:
+                        heads.add(norm)                     # trusted：只记只读动词
+                    if tier != "full":
+                        break                               # 只读/trusted 保持原行为：只看首词
+                    continue                                # full：继续扫脚本参数
+                # 非只读命令（full）：把脚本参数 basename 纳入签名，精准锁定「同一解释器+同一脚本」
+                # tok 可能带引号包裹（"E:\...\build_folders.py"），先去引号再判扩展名
+                bare = tok.strip('"').strip("'")
+                if any(bare.endswith("." + ext) for ext in _LEARN_SCRIPT_EXT):
+                    heads.add(norm)
         if not heads:
             return None
         prefix = {"": "shell", "trusted": "shell-trusted", "full": "shell-full"}[tier]
@@ -3095,6 +3778,12 @@ def auth_risk_level(sig: str) -> tuple[str, str]:
         return "无", "纯只读查询：仅查看数据，不修改文件、不对外发送，零副作用。"
     if family in ("opencli-trusted", "shell-trusted"):
         return "低", "只读查询 + 结果写入工作台/项目内缓存文件：可覆盖本地缓存，但不改系统配置、不对外发布。"
+    if family == "capture":
+        # 2026-12-17：capture|media|* 漏登记曾落 default「未知族→高风险」，
+        # 导致全自动列表里下载/写采集产物规则被误标高风险。
+        # 逻辑依据：_is_safe_local_capture_shell 已保证「仅写受信任本地目录、无4类真风险」，
+        # 与 shell-trusted「可覆盖本地文件、不改系统、不对外发布」同语义 → 同为低风险。
+        return "低", "下载/写采集产物（图片/视频/md/json）到工作台/项目目录：可覆盖本地文件，但不改系统配置、不对外发布。"
     if family in ("opencli-full", "shell-full"):
         action_txt = sig.lower()
         # 对外发布/删除类 = 高；其余写入/改动 = 中（均由签名动作词判定，非拍脑袋）
@@ -3125,8 +3814,31 @@ def _save_learned_auth(records: list[dict]) -> None:
     tmp.replace(LEARNED_AUTH_FILE)
 
 
+def _sig_match(pattern: str, actual: str) -> bool:
+    """通配签名匹配（2026-12-17 合并同类迁移）：账本签名每段可为 '*' 通配该段。
+    - 精确段必须字面相等；'*' 匹配任意值（含空）。
+    - 段数必须相等（防 shell|* 误匹配 opencli|xiaohongshu|search）。
+    逻辑：一条 opencli|xiaohongshu|* 覆盖该平台全部只读子命令；
+    shell|* 覆盖所有只读 shell 动词组合——这是「合并同类」能生效的底层能力。
+    """
+    p, a = str(pattern).split("|"), str(actual).split("|")
+    if len(p) != len(a):
+        return False
+    # shell-full 族：账本动词词集 ⊆ 命令动词词集 → 匹配。
+    # 用途：旧授权 shell-full|python 覆盖新签名 shell-full|build_folders+python
+    # （用户当初授权的是「python 这个工具」，语义上覆盖所有 python 脚本调用）。
+    subset_ok = p[0] == "shell-full"
+    for x, y in zip(p, a):
+        if x == "*" or x == y:
+            continue
+        if subset_ok and "+" in y and set(x.split("+")).issubset(set(y.split("+"))):
+            continue
+        return False
+    return True
+
+
 def _is_learned_authorized(fn_name: str, args: dict, cmd_str: str) -> bool:
-    """命令族是否已获永久授权：签名匹配 + 真灾难二次防线（双保险）。
+    """命令族是否已获永久授权：通配签名匹配 + 真灾难二次防线（双保险）。
     学习授权可覆盖 remove-item/taskkill 等（用户显式点加入全自动+二次确认），
     但格式化/删系统盘这类真灾难永不因账本放行。"""
     if fn_name != "run_shell":
@@ -3136,7 +3848,7 @@ def _is_learned_authorized(fn_name: str, args: dict, cmd_str: str) -> bool:
     sig = _command_family_signature(fn_name, args)
     if not sig:
         return False
-    return any(r.get("sig") == sig for r in _load_learned_auth())
+    return any(_sig_match(r.get("sig", ""), sig) for r in _load_learned_auth())
 
 
 def _record_learned_auth(fn_name: str, args: dict) -> tuple[bool, str]:
@@ -4429,8 +5141,14 @@ def _llm_call_with_500_self_heal(session, emit, *, active_tools, round_tokens: i
 
 
 class AgentSession:
-    """支持前端断点挂起与恢复的会话管理器；每轮结束落盘，重启/刷新后续接上次对话。"""
-    def __init__(self):
+    """支持前端断点挂起与恢复的会话管理器；每轮结束落盘，重启/刷新后续接上次对话。
+
+    多会话升级：state_file 可指定为 sessions/<id>.json；默认仍是根目录 session_state.json，
+    保证单会话模式/旧调用方逐字节兼容。长期记忆不随会话走——它来自 get_system_prompt()
+    读取的 agent_profile.md / fact_ledger / ron_os / lessons，任何新会话自动继承同一真相源。
+    """
+    def __init__(self, state_file: Path | None = None):
+        self.state_file = Path(state_file) if state_file is not None else SESSION_STATE_FILE
         self.reset()
         self.restore()
 
@@ -4452,16 +5170,31 @@ class AgentSession:
         self.image_archive: list[str] = []
         if clear_disk:
             try:
-                if SESSION_STATE_FILE.exists():
-                    SESSION_STATE_FILE.unlink()
+                if self.state_file.exists():
+                    self.state_file.unlink()
             except OSError:
                 pass
 
     # ---- 会话快照：落盘 / 恢复 ----
     def persist(self) -> None:
-        """把当前上下文 + 展示记录原子写入磁盘。每轮生成结束调用；失败不影响对话。"""
+        """把当前上下文 + 展示记录原子写入磁盘。每轮生成结束调用；失败不影响对话。
+
+        多会话元字段（title/created_at/updated_at/session_id）由 SessionManager 维护，
+        不属于 AgentSession 的运行时状态；此处读回并合并，避免每轮落盘把标题冲掉。
+        """
         try:
-            payload = {
+            payload = {}
+            # 读回已有会话文件的元字段（不含 messages/display_log，它们以内存态为权威）
+            if self.state_file.exists():
+                try:
+                    _old = json.loads(self.state_file.read_text(encoding="utf-8"))
+                    if isinstance(_old, dict):
+                        for _k in ("session_id", "title", "created_at", "updated_at"):
+                            if _k in _old:
+                                payload[_k] = _old[_k]
+                except Exception:
+                    pass
+            payload.update({
                 "version": 1,
                 "messages": self.messages,
                 "active_capabilities": self.active_capabilities,
@@ -4469,19 +5202,20 @@ class AgentSession:
                 "pending_action": self.pending_action,
                 "image_archive": self.image_archive,  # 图片路径档案：跨刷新/重启记住看过的图
                 "saved_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
-            }
-            tmp = SESSION_STATE_FILE.with_suffix(".json.tmp")
+            })
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(SESSION_STATE_FILE)               # 原子替换，避免半截文件
+            tmp.replace(self.state_file)                  # 原子替换，避免半截文件
         except Exception as e:
             print(f"[session] 快照落盘失败（不影响对话）：{e}")
 
     def restore(self) -> bool:
         """启动时恢复上次会话快照；损坏/版本不符则忽略，安全地开新对话。"""
-        if not SESSION_STATE_FILE.exists():
+        if not self.state_file.exists():
             return False
         try:
-            data = json.loads(SESSION_STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
             if data.get("version") != 1 or not isinstance(data.get("messages"), list):
                 return False
             msgs = data["messages"]
@@ -4669,17 +5403,19 @@ class AgentSession:
 
     def record_display(self, role: str, text: str = "", reasoning: list | None = None,
                        tool_logs: list | None = None, status: str = "", action: dict | None = None,
-                       deep_mode: bool | None = None, loop_guard: dict | None = None,
-                       turns: list | None = None) -> None:
+                        deep_mode: bool | None = None, loop_guard: dict | None = None,
+                        turns: list | None = None, sender: dict | None = None) -> None:
         """追加一条前端展示记录（不含 system/tool 内部消息）。
         turns：按轮交错的 {turn, reasoning, content, tools} 列表，供前端还原交错时间线；
-        旧记录无此字段时前端回退到扁平 reasoning/tool_logs 渲染。"""
+        旧记录无此字段时前端回退到扁平 reasoning/tool_logs 渲染。
+        sender：云端直出发言的身份元数据（sender_id/name/model_tag），供前端渲染群聊名牌。"""
         rec = {
             "role": role, "text": text, "reasoning": reasoning or [],
             "tool_logs": tool_logs or [], "status": status,
             **({"action": action} if action else {}),
             **({"deep_mode": deep_mode} if deep_mode is not None else {}),
             **({"loop_guard": loop_guard} if loop_guard else {}),
+            **({"sender": sender} if sender else {}),
         }
         if turns:
             rec["turns"] = turns
@@ -4910,7 +5646,7 @@ class AgentSession:
                 reasoning=result.get("reasoning"), tool_logs=result.get("tool_logs"),
                 status=result.get("status", ""), action=result.get("action"),
                 deep_mode=result.get("deep_mode"), loop_guard=result.get("loop_guard"),
-                turns=turn_records,
+                turns=turn_records, sender=result.get("sender"),
             )
             self.persist()
             return result
@@ -5032,7 +5768,7 @@ class AgentSession:
             if pa.get("from_feedback"):
                 done = {"status": "done", "reply": str(res), "tool_logs": tool_logs,
                         "deep_mode": getattr(self, "deep_mode", False), "fact_candidates": self.last_fact_candidates,
-                        "reasoning": reasoning_logs}
+                        "reasoning": reasoning_logs, "sender": dict(LOCAL_SENDER)}
                 emit({"type": "done", "result": done})
                 return finalize(done)
 
@@ -5045,6 +5781,22 @@ class AgentSession:
             if image_paths:
                 self.register_images(image_paths)
             self.messages.append({"role": "user", "content": user_input})
+            # 2026-12-17 阶段1.5：@已启用云端顾问且未@本地分身 → 云端直出发言，
+            # 本地 35B 完全不介入（用户实测 35B 吞掉云端回复代答，故改为直出）。
+            _direct_cloud = resolve_direct_cloud_speaker(user_input, emit)
+            if _direct_cloud:
+                _sender, _reply = _direct_cloud
+                # 云端发言写入对话历史（带身份元数据），让本地后续轮知道云端说过什么
+                self.messages.append({"role": "assistant", "content": _reply,
+                                      "sender": _sender["sender_id"]})
+                _cloud_done = {"status": "done", "reply": _reply,
+                               "tool_logs": [], "sender": _sender,
+                               "deep_mode": False, "fact_candidates": []}
+                emit({"type": "done", "result": _cloud_done})
+                return finalize(_cloud_done)
+            # 注意：@点名的所有分支（直出/降级/@本地分身）均已由 resolve_direct_cloud_speaker
+            # 单点处理，此处不再调用 resolve_cloud_mentions——避免同一次@重复出站/重复降级提示。
+            # 无@则零出站；@了但未启用/失败 → direct 内已 emit 降级说明并由本地接手。
             candidates = extract_fact_candidates(user_input)
             self.last_fact_candidates = candidates
             if candidates:
@@ -5173,6 +5925,8 @@ class AgentSession:
             # 解决多轮自动接力时每轮 6~8s prefill 期间界面停在上一轮结尾、看似卡住的问题。
             # 有图时上面虽已推"正在阅读"，但 turn_start 仍要推——每轮都有独立的 prefill 阶段。
             _prompt_chars = len(json.dumps(self.messages, ensure_ascii=False))
+            # 实时速率：开启本轮 prefill 吞字计时（首 token 前表盘显示"吞字 N t/s"并摆动）。
+            begin_prefill(_prompt_chars)
             # 交错时间线：每轮新建一条展示记录，后续 thinking/content/tool 依次归入此条。
             turn_records.append({"turn": round_no, "reasoning": "", "content": "", "tools": []})
             emit({"type": "turn_start", "turn": round_no, "context_chars": _prompt_chars})
@@ -5293,7 +6047,35 @@ class AgentSession:
                         _authorized_ok = _user_authorized and not _is_absolutely_dangerous_shell(cmd_str)
                         # ④命令族学习授权：已授权的同类命令免确认（签名命中 + 极端破坏二次防线）
                         _learned_ok = _is_learned_authorized(fn_name, args, cmd_str)
-                        if not (_is_safe_readonly_shell(cmd_str) or _authorized_ok or _learned_ok):
+                        # ⑤本地采集类安全命令（2026-12-17 零打扰）：项目目录内写采集产物/
+                        #   下载媒体，与 write_file 同口径免确认；4 类真风险仍被判定器挡住。
+                        _capture_ok = _is_safe_local_capture_shell(cmd_str)
+                        _readonly_ok = _is_safe_readonly_shell(cmd_str)
+                        # 2026-12-17 用户拍板：无/低风险命令（只读查询、本地采集写缓存）
+                        # 执行时静默写授权账本 → 全自动列表可见可撤销，执行行为不变（本来就免确认）。
+                        # 静默 = 不 emit learned_auth_updated（否则每次只读命令弹 toast 反而吵）；
+                        # 打开「全自动管理」tab 时 loadLearnedAuth 自然读到最新账本。
+                        if (_readonly_ok or _capture_ok) and not _learned_ok:
+                            _written, _sig = _record_learned_auth(fn_name, args)
+                            if _written and _sig:
+                                print(f"[learned-auth] 静默登记无/低风险命令族：{_sig}")
+                        # 2026-12-17 确认阈值：实际风险 >= 选中阈值才需确认（全系统唯一判定源 needs_confirm）。
+                        # 阈值="全部"时任何实际风险(最高3)都 < 哨兵(4) → 全部直接执行、审批卡不弹。
+                        # 天然安全命令按真实风险(无/低)参与判定——阈值选"无"时连它们也提示(用户要最严格)；
+                        # 不设无条件绕过，否则阈值"无/低"失效。仅显式授权(口头+账本)仍绕过(那是信任，非风险判定)。
+                        _cmd_sig = _command_family_signature(fn_name, args)
+                        if _readonly_ok:
+                            _cmd_risk = "无"
+                        elif _capture_ok:
+                            _cmd_risk = "低"
+                        else:
+                            _cmd_risk = auth_risk_level(_cmd_sig or "")[0]
+                        _risk_confirm = needs_confirm(_cmd_risk)
+                        # 真灾难底线（2026-12-17 用户拍板）：格式化磁盘/删系统盘等即便阈值="全部"
+                        # 也强制弹确认，绝不直接执行。这是唯一不可被阈值越过的硬底线——
+                        # _is_absolutely_dangerous_shell 是确定性检测，与阈值正交。
+                        _catastrophic = _is_absolutely_dangerous_shell(cmd_str)
+                        if _catastrophic or (not (_authorized_ok or _learned_ok) and _risk_confirm):
                             need_confirm = True
                             pa_payload = {
                                 "id": str(uuid.uuid4()),
@@ -5301,12 +6083,14 @@ class AgentSession:
                                 "fn_name": "run_shell",
                                 "args": args,
                                 "mode": "confirm",
-                                "title": f"是否允许执行以下 PowerShell 命令？\n`{cmd_str}`",
+                                # 真灾难底线拦截的卡加醒目前缀——阈值"全部"下也强制弹，用户需知道为何仍被拦
+                                "title": (("⚠️ 高风险底线拦截（格式化/删系统盘类，任何设置下都必须确认）：\n" if _catastrophic
+                                           else "是否允许执行以下 PowerShell 命令？\n") + f"`{cmd_str}`"),
                                 # 命令作用透明：确定性生成，帮用户判断是否放权（不调 LLM 防诱导）
                                 "purpose": _command_purpose(fn_name, args),
                                 "learnable": _command_family_signature(fn_name, args) is not None,
                                 # 2026-12-17：非只读命令也可加入全自动，但要按风险二次确认。
-                                "risk_level": auth_risk_level(_command_family_signature(fn_name, args) or "")[0],
+                                "risk_level": _cmd_risk,   # 与实际判定同源，避免前端显示档位与阈值判定漂移
                                 "options": ["是", "否"],
                             }
                     elif fn_name in {"record_fact", "correct_fact"}:
@@ -5662,7 +6446,8 @@ class AgentSession:
             if turn_records:
                 turn_records[-1]["content"] = reply_text
             # 推理链统一走 reasoning 字段返回（前端独立折叠展示），不再混入 tool_logs
-            done_result = {"status": "done", "reply": reply_text, "tool_logs": tool_logs, "deep_mode": self.deep_mode, "fact_candidates": self.last_fact_candidates, "reasoning": reasoning_logs}
+            done_result = {"status": "done", "reply": reply_text, "tool_logs": tool_logs, "deep_mode": self.deep_mode, "fact_candidates": self.last_fact_candidates, "reasoning": reasoning_logs,
+                           "sender": dict(LOCAL_SENDER)}   # 本地分身名牌（与云端对称）
             emit({"type": "done", "result": done_result})
             return finalize(done_result)
 

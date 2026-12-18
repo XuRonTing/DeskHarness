@@ -21,6 +21,7 @@
       --seal-soft:#F5E7E1;
       --jade:#2E5A5E;         /* 黛青 */
       --jade-soft:#E6EFEC;
+      --ron-avatar: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAFFklEQVR42u2YW2wVRRjHfzOzu+fsOT2U0tZaC2gJBBUETBC5iAQjBkVKDJgYiRIVRB6MIAETjZgYE0UMMUFRk0p5UVCRBzRoEIEEEBRUFCg3LcqtXFRoe87Z7nV8OLVF2nKJBjE5k+zDXHbmN/P9//NlVywYU6y5govkCi95wDxgHjAPmAfMA+YB24qQCiEv756Mzjq01qAjojBsrYdeM1IZWMkUOor+G0ApFU7TGQbeM5lbH5yDFRNIZaKjiFO/7GfbR29ycPsGrETBZYFsHy8hiMKAguKrKa28gV1rPuL7VTXs/nIFxT378MDC1fQedhdupgkh1Vnhl0hltD5CyHOmFUhltBt7IcmcJ8QRkdfAxqWv4mbSCAGbli7gife+ZfjkmRzY/BmgW7XpZdP4bhY0CAGmncSMJ9FRiBCCwPfwnQzxVFfcdCOB5+bGxZOYdqLTaBgXMkVBcRlm3MaMJ2ioP8Txfdsp6zMAaVg5nQqBm26gov8Q+t4+nlRJGQ0njrJn3UpOHNhJvKAQ33Uo6t6LysF3sOOTpfQZcTd9bx+Pm2li99oPqd+3A8tOdgh5AUtqnIY/cBpP03jiCLFUIT0GjuTYnu8IXAelDHwnw+jp85jy9nquHTQCZVhcP6qKx5Zs4eaqKbhOmtB3Ke87iDFPLWTs0wsYPf0FzHiSfndO5OHFa+nefwiek+kw3J2foNYgDHoPG4PnZDBiNkMfmInnOKx/50ViyRRO02luHH0fwx56ltWvTGPbx9UopdBEjHvmDe6eu5gjO7+mft9OfCdDFPjYhcVUPzqS5nSaVEkpM5btYPjkmSybPQmRKEBfDKBoMYpQNlXPvYWy4iAT1G35lGWzq4iCACNm42bTDJ74OMf3bmH7ympSJVfl9Ohk2LjkZQaNf4S+o6r4dccPSMNEGiYba+YTBR7dKnpwpv4wB7/5gu43DcWIxYnCiwyx1hppmOgww7tTR7NoYn+2vr+AipuGU9HvFsIgQGuNZScpqqikfu/3SKUAQeh7KNPCzTSS+f0o3Sp65YwjJeDjZdMoK0bo+wgp8bJppFIIIVpNd/Ea1JrM6VOk/zjBmtfncqz2aybMq8Gyk0SBn7MrIJVCa92yCIiW60pKRRh454SnRT6tMhL/LNVJw8SM2cRThXz+2iwShSWMmvosbraJwG3mVF0tPQfdhpAC33WQyqA53UhB8dUkSys5WrsdITs8nH8hF2sNWhOFAWbM5rdDB9hU8xKD759J9/5D8J1mti5/g6Ie/Rg7ayFSGfhOllRJGROer6bh2H72blhFLGmgo7Dt5M65KTpuvwCgkBJhWq31KAywU13ZsnwRZ47uZ9zcRSSLulG3bR2r5z/OwHun8OSK3UxbupkZy37AiNt8MGcSgduc06eQIKy/BHBWajWQZ63TjqPdrw8hiIKAguIyUqXXcPLnXegwBCEQImeCVOk1FJZfx8mfdhJ4zXjZNKnScnoMGI7dpSu/H67jyI9fEUURZjxB6HvYXYooqqjkVF0tge8hpSQMfLqW9ySWLORkXW2rhs8P+Bek7xMGHmY80e4KCnyP0Hcx4wmEkAipCH0X38kSRSHKtLDsJELKXHZo2XTouxgxuw1ECELPJYpCzJh9CalOa5RpoiyrXfrRWmOYFoYVa+3TUYgyTFSXIoTIjdFR1Pau1kjDQJnm3+fTGsOKgRCXnou17ly8HfXl2sLOzap1bswlrJP/JskD5gHzgHnA/wHgn1OxMOwzuKx7AAAAAElFTkSuQmCC");  /* Agent 头像（agent.ico 转 PNG 40x40） */
       --gold:#A98954;         /* 泥金 */
       --gold-soft:#F4ECDA;
       /* 语义文本色：按用户 6 类约定，色值取传统色系并在宣纸底上验过对比度 */
@@ -107,6 +108,63 @@
     }
     .btn-ghost:hover { border-color: var(--gold); color: var(--ink); background: var(--gold-soft); }
 
+    /* ---- 会话胶囊选择器：顶栏内紧凑浮层，沿用宣纸/朱砂/泥金配色 ---- */
+    /* 会话胶囊：交互控件不参与 flex 收缩，避免被 brand/modelBadge 挤压后内部溢出压住「新对话」(2026-12-17) */
+    .session-picker { position: relative; flex: 0 0 auto; }
+    .session-capsule {
+      max-width: 220px; min-width: 90px; height: 26px; padding: 0 10px;
+      background: var(--card); border: 1px solid var(--line-2); border-radius: 4px;
+      color: var(--ink); font-family: var(--serif); font-size: 12px; letter-spacing: .5px;
+      display: inline-flex; align-items: center; gap: 6px; cursor: pointer; box-sizing: border-box;
+      transition: border-color .15s, background .15s;
+    }
+    .session-capsule:hover { border-color: var(--gold); background: var(--gold-soft); }
+    .session-capsule .ico { width: 13px; height: 13px; stroke: var(--seal); flex: none; }
+    .session-capsule .cap-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
+    /* 顶栏 flex 收缩规则：新对话按钮与状态徽章不收缩不换行；brand 副标题优先让位 */
+    .topbar-title > .btn-ghost { flex: none; white-space: nowrap; }
+    .topbar-title > .badge, .topbar-title > .runtime-badge { flex: none; }
+    .topbar-title .brand small {
+      max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .session-menu {
+      /* fixed 而非 absolute：body overflow:hidden 会裁切 topbar 内向下展开的 absolute 浮层，
+         改为视口定位并在 toggleSessionMenu 里按胶囊坐标设 left/top，彻底避开裁切链。 */
+      display: none; position: fixed; top: 32px; left: 0; z-index: 160;
+      width: 340px; max-width: calc(100vw - 40px); max-height: 60vh; overflow: auto;
+      background: var(--card); border: 1px solid var(--line-2); border-top: 3px solid var(--gold);
+      border-radius: 3px; box-shadow: 0 14px 44px rgba(36,31,27,.22); padding: 6px;
+      box-sizing: border-box;
+    }
+    .session-menu.show { display: block; }
+    .session-search {
+      width: 100%; box-sizing: border-box; padding: 6px 9px; margin-bottom: 6px;
+      border: 1px solid var(--line); border-radius: 3px; background: var(--paper-2);
+      color: var(--ink); font-size: 12px; font-family: var(--sans);
+    }
+    .session-search:focus { outline: none; border-color: var(--gold); }
+    .session-group-label {
+      font-family: var(--serif); font-size: 11px; color: var(--ink-3);
+      letter-spacing: 1px; padding: 8px 8px 4px; border-bottom: 1px solid var(--line);
+    }
+    .session-item {
+      display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 3px;
+      cursor: pointer; border-left: 2px solid transparent;
+    }
+    .session-item:hover { background: var(--gold-soft); }
+    .session-item.active { background: var(--jade-soft); border-left-color: var(--jade); }
+    .session-item .s-title {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 13px; color: var(--ink);
+    }
+    .session-item .s-meta { font-family: var(--mono); font-size: 10px; color: var(--ink-3); flex: none; }
+    .session-item .s-act {
+      flex: none; border: none; background: transparent; color: var(--ink-3);
+      cursor: pointer; padding: 2px 4px; font-size: 12px; border-radius: 2px;
+    }
+    .session-item .s-act:hover { color: var(--seal); background: var(--seal-soft); }
+    .session-empty { padding: 14px 8px; text-align: center; color: var(--ink-3); font-size: 12px; }
+
     /* ---- 统一线性图标：currentColor 继承按钮文字色，笔画与国风细边框同调 ---- */
     .ico {
       width: 14px; height: 14px; flex: none; display: inline-block;
@@ -147,6 +205,27 @@
     .msg-row { display: flex; flex-direction: column; max-width: 82%; min-width: 0; }
     .msg-row.user { align-self: flex-end; align-items: flex-end; }
     .msg-row.bot { align-self: flex-start; align-items: flex-start; }
+    /* ---- 群聊身份名牌（2026-12-17）：本地黛青 / 云端泥金，左边框一眼分身 ---- */
+    .msg-row.bot.local-sender { border-left: 3px solid var(--jade); padding-left: 10px; }
+    .msg-row.bot.cloud-sender { border-left: 3px solid var(--gold); padding-left: 10px; }
+    .sender-badge {
+      display: inline-flex; align-items: center; gap: 6px; margin-bottom: 5px;
+      padding: 2px 8px; border-radius: 3px; font-size: 11.5px; line-height: 1.4;
+      background: var(--jade-soft); color: var(--jade); border: 1px solid var(--line);
+    }
+    .cloud-sender .sender-badge { background: var(--gold-soft); color: var(--gold); }
+    /* Agent 头像（本地分身专属）：圆形裁切，与 emoji 头像同尺寸对齐 */
+    .sender-avatar-img {
+      display: inline-block; flex: none; width: 17px; height: 17px;
+      border-radius: 50%; background-image: var(--ron-avatar);
+      background-size: cover; background-position: center;
+      border: 1px solid var(--line-2); vertical-align: -4px;
+    }
+    .sender-badge .sender-name { font-family: var(--serif); font-weight: 600; }
+    .sender-badge .sender-model {
+      font-family: var(--mono); font-size: 10px; opacity: .85;
+      padding-left: 6px; border-left: 1px solid currentColor;
+    }
     .bubble {
       padding: 12px 16px;
       border-radius: 3px;             /* 方角：器物语言，非 SaaS 大圆角 */
@@ -154,6 +233,26 @@
       white-space: pre-wrap; word-break: break-word;
     }
     .user .bubble { background: var(--jade-soft); color: var(--jade); border: 1px solid var(--line-2); border-bottom-right-radius: 1px; }
+    /* ---- 用户气泡引用层（Gemini 双层结构，2026-12-17）：上层独立引用条 + 下层纯正文气泡 ---- */
+    .user-quote-ref {
+      max-width: 100%; margin-bottom: 6px; padding: 7px 11px;
+      display: flex; align-items: flex-start; gap: 8px;
+      background: var(--muted); border: 1px solid var(--line-2);
+      border-left: 2px solid var(--gold); border-radius: 6px;
+      cursor: pointer; transition: border-color .15s;
+    }
+    .user-quote-ref:hover { border-color: var(--gold); }
+    .user-quote-ref .ref-icon {
+      flex: none; font-family: var(--serif); font-size: 15px; line-height: 1.4;
+      color: var(--ink-3);
+    }
+    .user-quote-ref .ref-text {
+      flex: 1; min-width: 0; font-family: var(--serif); font-size: 12.5px;
+      line-height: 1.6; color: var(--muted-foreground);
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3;
+      overflow: hidden; white-space: pre-wrap; word-break: break-word;
+    }
+    .user-quote-ref.expanded .ref-text { -webkit-line-clamp: unset; display: block; }
     /* ---- 用户气泡就地编辑：hover 显操作栏，行内编辑框复用宣纸/朱砂体系 ---- */
     .user-msg-actions { display: flex; gap: 8px; margin-top: 3px; opacity: .5; transition: opacity .15s ease; }
     .msg-row.user:hover .user-msg-actions, .msg-row.user:focus-within .user-msg-actions { opacity: 1; }
@@ -184,34 +283,40 @@
     }
     .bot .bubble::before { display: none; }          /* 书角金折线随白框一并去掉 */
     .bot .bubble:empty { display: none; }
-    /* ---- 回复一键复制：默认低调，hover 整条消息时显现，不抢正文视觉 ---- */
+    /* ---- 回复一键复制（铭文式：无框纯文字，hover 浮出，不抢正文）---- */
     .copy-btn {
       align-self: flex-start; margin-top: 1px;
-      padding: 2px 9px;
-      font-family: var(--serif); font-size: 11px; letter-spacing: 1px;
+      padding: 3px 8px;
+      font-family: var(--serif); font-size: 11.5px; letter-spacing: 1.5px;
       color: var(--ink-3); background: transparent;
-      border: 1px solid var(--line); border-radius: 2px;
-      cursor: pointer; opacity: .45;
-      transition: opacity .18s, color .18s, border-color .18s;
+      border: 1px solid transparent; border-radius: 2px;
+      cursor: pointer; opacity: .5;
+      transition: opacity .2s, color .2s, background .2s;
     }
     .msg-row.bot:hover > .copy-btn, .copy-btn:hover, .copy-btn.copied { opacity: 1; }
-    .copy-btn:hover { color: var(--seal); border-color: var(--gold); }
-    .copy-btn.copied { color: var(--ok); border-color: var(--ok); }
+    .copy-btn:hover { color: var(--seal); background: var(--gold-soft); }
+    .copy-btn.copied { color: var(--ok); background: transparent; }
 
-    /* ---- 回复工具条：复制 + 赞/踩同排，默认低调，hover 整条消息才显现 ---- */
-    .msg-tools { align-self: flex-start; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
-    .msg-row.bot .msg-tools .copy-btn { opacity: .45; }
-    .msg-row.bot:hover .msg-tools .copy-btn, .msg-row.bot .msg-tools .copy-btn:hover, .msg-row.bot .msg-tools .copy-btn.copied { opacity: 1; }
+    /* ---- 回复工具条：铭文式纯文字操作，去边框；与正文宋体同源（2026-12-17 重设）---- */
+    .msg-tools {
+      align-self: flex-start; display: flex; align-items: center; flex-wrap: wrap;
+      gap: 2px; margin-top: 12px; padding-top: 8px;
+      border-top: 1px solid var(--line);
+    }
+    .msg-row.bot .msg-tools .copy-btn { opacity: .5; }
+    .msg-row.bot:hover .msg-tools .copy-btn,
+    .msg-row.bot .msg-tools .copy-btn:hover,
+    .msg-row.bot .msg-tools .copy-btn.copied { opacity: 1; }
     .fb-btn {
-      padding: 2px 8px; font-family: var(--serif); font-size: 11px; letter-spacing: 1px;
-      color: var(--ink-3); background: transparent; border: 1px solid var(--line); border-radius: 2px;
-      cursor: pointer; opacity: .45; transition: opacity .18s, color .18s, border-color .18s;
+      padding: 3px 8px; font-family: var(--serif); font-size: 11.5px; letter-spacing: 1.5px;
+      color: var(--ink-3); background: transparent; border: 1px solid transparent; border-radius: 2px;
+      cursor: pointer; opacity: .5; transition: opacity .2s, color .2s, background .2s;
     }
     .msg-row.bot:hover .fb-btn, .fb-btn:hover { opacity: 1; }
-    .fb-btn:hover { color: var(--seal); border-color: var(--gold); }
-    .fb-btn.on-up { color: var(--ok); border-color: var(--ok); opacity: 1; }
-    .fb-btn.on-down { color: var(--seal); border-color: var(--seal); opacity: 1; }
-    .fb-btn:disabled { cursor: default; opacity: .7; }
+    .fb-btn:hover { color: var(--seal); background: var(--gold-soft); }
+    .fb-btn.on-up { color: var(--ok); background: transparent; opacity: 1; }
+    .fb-btn.on-down { color: var(--seal); background: transparent; opacity: 1; }
+    .fb-btn:disabled { cursor: default; opacity: .65; }
     .fb-reason {
       display: none; align-items: center; gap: 5px; width: 100%; margin-top: 4px;
     }
@@ -571,37 +676,34 @@
       background: var(--paper-2); border: 1px solid var(--line); border-left: 2px solid var(--line-2);
       border-radius: 2px;
     }
-    /* ---- 输出完成状态徽章：操作栏内同行呈现，一眼区分「输出中」与「已结束」 ----
-       pending=微弱呼吸；done=松绿醒目克制；stopped/restored=灰墨低调；ended=异常终态中性 ---- */
+    /* ---- 输出状态尾注（2026-12-17 重设）：去徽章框，改「小圆点 + 宋体小字」，
+       与正文同源、克制不抢戏；圆点颜色承载状态语义，数字用等宽对齐 ---- */
     .output-status {
-      align-self: center; display: inline-flex; align-items: center; gap: 4px;
-      margin-left: 6px;
-      font-family: var(--sans); font-size: 11px; font-weight: 400; letter-spacing: 0;
+      align-self: center; display: inline-flex; align-items: center; gap: 6px;
+      margin-left: 10px; padding: 0; border: 0; background: transparent;
+      font-family: var(--serif); font-size: 11.5px; font-weight: 400; letter-spacing: .5px;
       font-variant-numeric: tabular-nums; white-space: nowrap; user-select: none;
-      padding: 3px 9px; border-radius: 3px; border: 1px solid transparent;
+      color: var(--ink-3);
+    }
+    .output-status::before {
+      content: ''; flex: none; width: 5px; height: 5px;
+      border-radius: 50%; background: currentColor; opacity: .55;
     }
     .output-status.pending {
-      color: var(--ink-3); border-color: transparent;
+      color: var(--ink-3);
       animation: statusPulse 1.8s ease-in-out infinite;
     }
-    /* 四段式实时心跳：慢脉冲表示"进行中"，青碧色系克制醒目，避免与已完成(松绿)混淆 */
+    /* 四段式实时心跳：青碧色慢脉冲表"进行中"，与松绿"已完成"区分 */
     .output-status.active {
-      color: var(--jade); border-color: transparent;
+      color: var(--jade);
       animation: statusPulse 1.5s ease-in-out infinite;
     }
-    @keyframes statusPulse { 0%,100% { opacity: .4; } 50% { opacity: .9; } }
-    .output-status.done {
-      color: var(--ok); background: rgba(46,125,79,.06); border-color: var(--ok);
-    }
-    .output-status.stopped {
-      color: var(--ink-3); background: transparent; border-color: var(--line);
-    }
-    .output-status.restored {
-      color: var(--jade); background: transparent; border-color: var(--line);
-    }
-    .output-status.ended {
-      color: var(--ink-3); background: transparent; border-color: var(--line);
-    }
+    @keyframes statusPulse { 0%,100% { opacity: .45; } 50% { opacity: 1; } }
+    .output-status.done { color: var(--ok); }
+    .output-status.done::before { opacity: 1; }
+    .output-status.stopped { color: var(--ink-3); }
+    .output-status.restored { color: var(--jade); }
+    .output-status.ended { color: var(--ink-3); }
 
     /* ---- 流式活性指示：脉冲圆点 + 等待秒数 ----
        三态语义：青=有 token 在吐；金=服务正常但模型静默；朱=连心跳都收不到（疑似断线） */
@@ -634,6 +736,97 @@
        旧版整片泥金渐变 + 四处朱砂（竖签/徽章/标题/主按钮）= 告警语言，
        与时间线的素净宣纸不合群。现改为「卡片即纸面」：朱砂退到 hover 危险语义，
        常态只用黛青/泥金点缀，命令块与主按钮统一等宽卡片风。 ---- */
+    /* 确认卡独立对话块（2026-12-17）：与上一消息拉开距离 + 淡墨分隔 + 小标签，
+       避免工具条(上一条)与确认卡(下一条)贴在一起被误认为同一段对话。 */
+    .msg-row-action {
+      margin-top: 16px;             /* 叠加 chatBox 的 18px gap → 总 34px */
+      padding-top: 18px;
+      border-top: 1px solid var(--line-2);
+      position: relative;
+    }
+    .msg-row-action::before {
+      content: '待确认操作';
+      position: absolute; top: -1px; left: 0;
+      transform: translateY(-50%);
+      background: var(--paper-2); padding: 0 8px 0 2px;
+      font-family: var(--serif); font-size: 10.5px; letter-spacing: 2px;
+      color: var(--ink-3);
+    }
+    /* 历史恢复：卡片挂在正文同一行内，紧跟工具条——补上分隔与留白（与实时路径视觉一致）。
+       同时给含卡片的行加下边距，让「结束模块」与「下一段内容」彻底分开。 */
+    .msg-row.bot > .msg-tools ~ .action-card {
+      margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line-2);
+    }
+    .msg-row.bot:has(> .action-card) { margin-bottom: 10px; }
+    /* ---- LLM 正文提问选项卡（2026-12-17）：LLM 在文字里问「要不要做X」时，
+       把末段确认问句渲染成可点击卡片；点击后回送用户决策，仍走标准工具确认二次把关。 ---- */
+    /* ---- 国风确认弹窗（2026-12-17）：替代浏览器原生 confirm，风格与界面统一 ---- */
+    .modal-mask {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(36,31,27,.34);
+      display: none; align-items: center; justify-content: center;
+    }
+    .modal-mask.open { display: flex; }
+    .modal-box {
+      width: 440px; max-width: calc(100vw - 40px);
+      background: var(--paper-2); border: 1px solid var(--line-2);
+      border-top: 3px solid var(--gold); border-radius: 4px;
+      box-shadow: 0 14px 44px rgba(36,31,27,.22);
+      padding: 22px 24px 20px; box-sizing: border-box;
+    }
+    .modal-box .modal-title {
+      font-family: var(--serif); font-size: 15px; font-weight: 600;
+      letter-spacing: 1.5px; color: var(--ink); margin-bottom: 14px;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .modal-box .modal-msg {
+      font-family: var(--serif); font-size: 13px; line-height: 1.85;
+      color: var(--ink-2); white-space: pre-wrap; word-break: break-word;
+      margin-bottom: 22px;
+    }
+    .modal-box .modal-msg .warn-icon { color: var(--warn); margin-right: 4px; }
+    .modal-box .modal-actions {
+      display: flex; justify-content: flex-end; gap: 10px;
+    }
+    .modal-box .modal-btn {
+      padding: 7px 20px; font-family: var(--serif); font-size: 12.5px;
+      letter-spacing: 2px; cursor: pointer; border-radius: 3px;
+      transition: all .18s;
+    }
+    .modal-box .modal-btn.cancel {
+      background: transparent; color: var(--ink-3);
+      border: 1px solid var(--line-2);
+    }
+    .modal-box .modal-btn.cancel:hover { border-color: var(--gold); color: var(--ink); }
+    .modal-box .modal-btn.ok {
+      background: var(--jade); color: #fff; border: 1px solid var(--jade);
+    }
+    .modal-box .modal-btn.ok:hover { background: var(--jade-d); border-color: var(--jade-d); }
+    .modal-box .modal-btn.ok.danger { background: var(--seal); border-color: var(--seal); }
+    .modal-box .modal-btn.ok.danger:hover { background: var(--seal-d); border-color: var(--seal-d); }
+
+    .ask-card {
+      margin-top: 14px; padding: 12px 16px;
+      background: var(--gold-soft); border: 1px solid var(--line-2);
+      border-left: 3px solid var(--gold); border-radius: 3px;
+      max-width: 100%; box-sizing: border-box;
+    }
+    .ask-card .ask-q {
+      font-family: var(--serif); font-size: 12.5px; line-height: 1.6;
+      color: var(--ink); margin-bottom: 10px; word-break: break-word;
+    }
+    .ask-card .ask-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .ask-btn {
+      padding: 4px 14px; font-family: var(--serif); font-size: 12px; letter-spacing: 1px;
+      color: var(--ink); background: var(--card); border: 1px solid var(--line-2);
+      border-radius: 2px; cursor: pointer; transition: all .18s;
+    }
+    .ask-btn:hover { border-color: var(--gold); color: var(--seal); }
+    .ask-btn.yes { border-color: var(--ok); color: var(--ok); }
+    .ask-btn.yes:hover { background: var(--ok); color: #fff; }
+    .ask-btn.handled { opacity: .5; pointer-events: none; }
     .action-card {
       background: var(--card); border: 1px solid var(--line-2);
       border-left: 3px solid var(--gold);                 /* 泥金竖签，替代朱砂 */
@@ -728,6 +921,21 @@
     .queue-item.active .q-num { background: var(--seal); color: #FBEFE6; border-color: var(--seal); }
     .q-text { flex: 1; min-width: 0; font-size: 12px; color: var(--ink); line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .q-text .q-running { color: var(--seal); font-weight: 600; }
+    /* 队列附件标记（2026-12-17）：一眼看出排队任务是否带图/带路径 */
+    .q-attach {
+      flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px;
+      padding: 1px 6px; border-radius: 3px; font-size: 11px; line-height: 1.6;
+      background: var(--gold-soft); border: 1px solid var(--gold); color: var(--seal);
+      cursor: help;
+    }
+    .q-edit-box { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 4px 0; }
+    .q-edit-box textarea {
+      width: 100%; min-height: 56px; box-sizing: border-box;
+      border: 1px solid var(--seal); border-radius: 3px; padding: 6px 8px;
+      font-family: inherit; font-size: 12px; line-height: 1.5; color: var(--ink);
+      background: var(--paper); resize: vertical;
+    }
+    .q-edit-btns { display: flex; justify-content: flex-end; gap: 6px; }
     .q-ops { flex: 0 0 auto; display: flex; gap: 2px; }
     .q-ops button { border: 1px solid var(--line); background: var(--card); color: var(--ink-2); border-radius: 2px; width: 24px; height: 24px; font-size: 12px; line-height: 1; cursor: pointer; padding: 0; }
     .q-ops button:hover { border-color: var(--gold); color: var(--seal); }
@@ -744,7 +952,64 @@
     .chip img { height: 24px; width: 24px; object-fit: cover; border-radius: 2px; }
     .chip span.close { cursor: pointer; font-weight: bold; color: var(--seal); }
     .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
-    .input-row { display: flex; gap: 10px; align-items: flex-end; }
+    /* ---- 独立引用芯片（Quote Chip，2026-12-17）：输入框正上方的暖米色引用条 ---- */
+    .quoted-chip-bar {
+      display: none; align-items: flex-start; gap: 10px;
+      margin: 0 0 8px; padding: 9px 12px;
+      background: var(--gold-soft); border: 1px solid var(--gold);
+      border-left: 3px solid var(--seal); border-radius: 8px;
+    }
+    .quoted-chip-bar.show { display: flex; }
+    .quoted-chip-icon {
+      flex: none; width: 20px; height: 20px; color: var(--seal);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-family: var(--serif); font-size: 18px; line-height: 1;
+    }
+    .quoted-chip-text {
+      flex: 1; min-width: 0; font-family: var(--serif); font-size: 12px;
+      line-height: 1.6; color: var(--ink-2);
+      display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+      overflow: hidden; white-space: pre-wrap; word-break: break-word;
+      cursor: help;   /* 悬停看全文（title 属性） */
+    }
+    .quoted-chip-close {
+      flex: none; width: 22px; height: 22px; border: none; border-radius: 4px;
+      background: transparent; color: var(--ink-3); cursor: pointer;
+      font-size: 17px; line-height: 1; display: inline-flex;
+      align-items: center; justify-content: center;
+    }
+    .quoted-chip-close:hover { background: var(--seal-soft); color: var(--seal); }
+    .input-row { display: flex; gap: 10px; align-items: flex-end; position: relative; }
+    /* ---- @点名浮层（2026-12-17）：输入@弹出候选，键盘↑↓/Enter/Esc ---- */
+    .mention-pop {
+      position: absolute; bottom: calc(100% + 6px); left: 0;
+      width: calc(100% - 100px); max-width: 460px;
+      background: var(--card); border: 1px solid var(--line-2); border-radius: 3px;
+      box-shadow: 0 6px 22px rgba(36,31,27,.1);
+      padding: 5px; z-index: 60; display: none;
+    }
+    .mention-pop.open { display: block; }
+    .mention-pop .mp-hint {
+      padding: 5px 9px 6px; font-family: var(--serif); font-size: 10.5px;
+      letter-spacing: 1px; color: var(--ink-3); border-bottom: 1px solid var(--line);
+      margin-bottom: 4px;
+    }
+    .mention-item {
+      display: flex; align-items: center; gap: 9px;
+      padding: 7px 9px; border-radius: 2px; cursor: pointer;
+      font-family: var(--serif); font-size: 12.5px; color: var(--ink);
+    }
+    .mention-item:hover, .mention-item.sel { background: var(--gold-soft); }
+    .mention-item.m-local { border-left: 3px solid var(--jade); }
+    .mention-item.m-cloud { border-left: 3px solid var(--gold); }
+    .mention-item.disabled { opacity: .45; cursor: not-allowed; }
+    .mention-item .mi-avatar { font-size: 14px; flex: none; }
+    .mention-item .mi-name { font-weight: 600; }
+    .mention-item .mi-model {
+      margin-left: auto; font-family: var(--mono); font-size: 10px;
+      color: var(--ink-3); opacity: .8;
+    }
+    .mention-item .mi-off { font-family: var(--serif); font-size: 10px; color: var(--seal); }
     textarea {
       flex: 1; min-width: 0;
       height: 200px; min-height: 68px; max-height: 200px;   /* 默认高度 = 用户拉满高度 F08 */
@@ -930,6 +1195,31 @@
     /* ---- 全自动管理：已授权命令族清单 ---- */
     .auto-intro {
       font-size: 11.5px; line-height: 1.6; color: var(--ink-3); padding: 10px 12px 4px;
+    }
+    /* 确认阈值配置：与筛选 tab 同视觉语言，泥金分隔 */
+    .threshold-config {
+      padding: 8px 12px 10px; border-bottom: 1px solid var(--line-2);
+      background: var(--card);
+    }
+    .threshold-label {
+      font-family: var(--serif); font-size: 11.5px; color: var(--ink);
+      letter-spacing: .5px; margin-bottom: 7px;
+    }
+    .threshold-sub { font-family: var(--sans); font-size: 10px; color: var(--ink-3); }
+    .threshold-opts { display: flex; gap: 3px; }
+    .threshold-opt {
+      flex: 1; text-align: center; font-family: var(--serif); font-size: 11px;
+      padding: 4px 2px; border-radius: 3px; color: var(--ink-3);
+      cursor: pointer; border: 1px solid var(--line); transition: all .15s;
+    }
+    .threshold-opt:hover { color: var(--seal-d); border-color: var(--gold); }
+    .threshold-opt.active {
+      color: var(--seal); background: var(--gold-soft);
+      border-color: var(--gold); font-weight: 600;
+    }
+    .threshold-hint {
+      margin-top: 7px; font-family: var(--sans); font-size: 10px;
+      line-height: 1.5; color: var(--ink-3);
     }
     /* 全自动管理：风险等级筛选 tab（全部/高/中/低/无） */
     .auto-filter-tabs {
@@ -1146,6 +1436,12 @@
     .img-lightbox img { max-width: 92vw; max-height: 86vh; border-radius: 6px; box-shadow: 0 12px 40px rgba(0,0,0,.5); cursor: default; background: #fff; }
     .img-lightbox-bar { margin-top: 12px; color: #f8fafc; font-size: 13px; display: flex; gap: 16px; align-items: center; }
     .img-lightbox-close { background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.3); color: #fff; padding: 4px 14px; border-radius: 99px; cursor: pointer; }
+    /* 顶栏窄屏降级(2026-12-17)：≤1200px 隐藏品牌副标题、缩短会话胶囊，优先保住交互控件不溢出 */
+    @media(max-width:1200px){
+      .topbar-title .brand small { display: none; }
+      .session-capsule .cap-title { max-width: 80px; }
+    }
+    @media(max-width:1050px){ .topbar-title > .badge { display: none; } }  /* 极窄屏隐藏模型角标，保状态徽章与交互按钮 */
     @media(max-width:760px){ .side-panel{ display:none; } .brand small{ display:none; } }
     /* ---- 首屏骨架屏（2026-12-16）：load_url 后到脚本初始化完成之间的白屏遮罩 ---- */
     #bootSplash {
@@ -1202,6 +1498,13 @@
       <div class="topbar-title">
         <span class="seal">AI</span>
         <span class="brand">本地智能工作台<small id="brandSubtitle">LOCAL AGENT · 连接中…</small></span>
+        <div class="session-picker" id="sessionPicker">
+          <button class="session-capsule" id="sessionCapsule" onclick="toggleSessionMenu()" title="切换历史会话">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span class="cap-title" id="sessionCapTitle">会话</span><span>▾</span>
+          </button>
+        </div>
+        <button class="btn-ghost" onclick="newSession()" title="开启新的独立会话（长期记忆自动继承）">+ 新对话</button>
         <span class="badge" id="modelBadge">加载中...</span>
         <span class="runtime-badge" id="runtimeBadge" title="LLM 运行状态"><i class="dot"></i><span id="runtimeText">启动中</span></span>
       </div>
@@ -1239,8 +1542,15 @@
         <button class="btn-ghost" id="thinkBtn" onclick="cycleThink()" title="推理预算：自动按任务复杂度分级 / 强制深推理 / 强制轻量"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 3a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 1 5 3 3 0 0 0 4 3V3z"/><path d="M14.5 3a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-1 5 3 3 0 0 1-4 3V3z"/></svg><span class="btn-label">推理：自动</span></button>
         <button class="btn-ghost" id="showThinkBtn" onclick="toggleShowThink()" title="是否让模型吐出思考过程（原生 thinking）并展示，默认关闭——日常对话更干脆，需要深度思考时点开"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.5 10.9c.6.4.9 1 .9 1.6V17h5.2v-1.5c0-.6.3-1.2.9-1.6A6 6 0 0 0 12 3z"/><line x1="10" y1="20" x2="14" y2="20"/></svg><span class="btn-label">思考过程：关</span></button>
       </div>
+      <!-- 独立引用芯片：划词引用不再塞 textarea，暂存于此，发送时拼到问题前 -->
+      <div class="quoted-chip-bar" id="quotedChipBar">
+        <span class="quoted-chip-icon" aria-hidden="true">↳</span>
+        <div class="quoted-chip-text" id="quotedChipText" title=""></div>
+        <button type="button" class="quoted-chip-close" id="quotedChipClose" onclick="clearPendingQuote()" title="移除引用">×</button>
+      </div>
       <div class="input-row">
-        <textarea id="msgInput" placeholder="输入指令...（Enter 发送，Shift + Enter 换行，支持 Ctrl + V 粘贴截图）"></textarea>
+        <div class="mention-pop" id="mentionPop"></div>
+        <textarea id="msgInput" placeholder="输入指令...（@ 点名顾问，Enter 发送，Shift + Enter 换行，支持 Ctrl + V 粘贴截图）"></textarea>
         <div class="send-actions">
           <button class="btn-steer" id="steerBtn" onclick="sendSteerHint()" title="运行中实时插话（Ctrl+Enter）：把输入框里的指引立刻注入下一轮思考，不打断当前生成"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8z"/></svg>⚡ 立即插话</button>
           <button class="btn-stop" id="stopBtn" onclick="stopGeneration()" style="display:none" title="停止当前这条生成；不会关闭 LLM，也不会中断队列里其他消息"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/></svg>停止</button>
@@ -1278,7 +1588,7 @@
         </div>
         <div class="gauge">
           <div class="gauge-dial"><div class="gauge-needle" id="tpsNeedle"></div></div>
-          <div class="gauge-name">吐字</div>
+          <div class="gauge-name" id="tpsName">吐字</div>
           <div class="gauge-val" id="tpsVal">—</div>
           <div class="gauge-sub" id="tpsSub">token/s</div>
         </div>
@@ -1317,6 +1627,18 @@
         <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="clearAllLearnedAuth()">全部禁止</button>
       </div>
       <div class="auto-intro" id="autoIntro">这些命令已授权全自动执行，无需逐条确认。「禁止」后立即从列表移除，下次将重新弹窗确认。</div>
+      <!-- 确认阈值：实际风险 >= 选中级别才提示；"全部"=全放行 -->
+      <div class="threshold-config">
+        <div class="threshold-label">需确认的风险等级 <span class="threshold-sub">（≥ 选中级别才提示）</span></div>
+        <div class="threshold-opts" id="thresholdOpts">
+          <div class="threshold-opt" data-threshold="全部" onclick="setConfirmThreshold('全部')">全部</div>
+          <div class="threshold-opt" data-threshold="高" onclick="setConfirmThreshold('高')">高</div>
+          <div class="threshold-opt" data-threshold="中" onclick="setConfirmThreshold('中')">中</div>
+          <div class="threshold-opt" data-threshold="低" onclick="setConfirmThreshold('低')">低</div>
+          <div class="threshold-opt" data-threshold="无" onclick="setConfirmThreshold('无')">无</div>
+        </div>
+        <div class="threshold-hint" id="thresholdHint"></div>
+      </div>
       <div class="auto-filter-tabs" id="autoFilterTabs">
         <div class="auto-filter-tab active" data-risk="全部" onclick="setAutoRiskFilter('全部')">全部</div>
         <div class="auto-filter-tab" data-risk="高" onclick="setAutoRiskFilter('高')">高风险</div>
@@ -1928,11 +2250,22 @@
       const pinTitle = job.pinned ? '取消置顶' : '置顶（排到所有普通消息之前）';
       // 预览：去掉换行，截取前 60 字
       const preview = (job.displayMsg || '').replace(/\s+/g, ' ').slice(0, 60);
+      // 附件标记：图片数 + 路径数，一眼看出排队任务是否带附件
+      const nImg = (job.payload && job.payload.images_base64 || []).length;
+      const nPath = (job.payload && job.payload.image_paths || []).length;
+      const attachTip = [
+        nImg ? `${nImg} 张图片` : '',
+        nPath ? `${nPath} 个本地路径：${(job.payload.image_paths || []).join('、')}` : '',
+      ].filter(Boolean).join('；');
+      const attachHtml = (nImg || nPath)
+        ? `<span class="q-attach" title="${escapeHtml(attachTip)}">📎${nImg || nPath}</span>` : '';
       return `<div class="queue-item" data-id="${job.id}">
         <span class="q-num">${i + 1}</span>
+        ${attachHtml}
         <span class="q-text" title="${escapeHtml(job.displayMsg || '')}">${escapeHtml(preview)}</span>
         <span class="q-ops">
-          <button class="steer-queue-btn" title="立即注入当前运行中的助手（不排队，直接插话）" onclick="injectQueuedAsSteer('${job.id}')">⚡</button>
+          <button class="steer-queue-btn" title="空闲=立即执行这条；运行中=实时插话注入" onclick="smartFireQueueItem('${job.id}')">⚡</button>
+          <button title="编辑这条内容" onclick="editQueueItem('${job.id}')">✎</button>
           <button title="上移" onclick="moveQueueItem('${job.id}',-1)" ${upDis}>↑</button>
           <button title="下移" onclick="moveQueueItem('${job.id}',1)" ${downDis}>↓</button>
           <button title="${pinTitle}" onclick="togglePin('${job.id}')">${pinIcon}</button>
@@ -1940,6 +2273,33 @@
         </span>
       </div>`;
     }).join('');
+    persistQueue();   // 队列变动后持久化（fire-and-forget，失败不影响 UI）
+  }
+
+  // 队列持久化（2026-12-17）：排除执行中项（它由 resume 机制恢复，不作为排队消息重复恢复）
+  function persistQueue() {
+    try {
+      const jobs = msgQueue.filter(j => j.id !== runningJobId);
+      fetch('/api/queue', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({jobs}),
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
+  // 刷新后恢复队列：从后端拉取本会话排队任务
+  async function restoreQueue() {
+    try {
+      const res = await fetch('/api/queue', {cache:'no-store'});
+      const data = await res.json();
+      const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      if (!jobs.length) return;
+      // 过滤掉执行中项（与 renderQueue 同口径）并接到本地队列
+      const active = jobs.filter(j => j && j.id && j.id !== runningJobId);
+      if (!active.length) return;
+      msgQueue = msgQueue.concat(active);
+      renderQueue();
+    } catch (e) { /* 恢复失败不影响正常使用 */ }
   }
 
   function toggleQueue() { queueCollapsed = !queueCollapsed; renderQueue(); }
@@ -1995,17 +2355,76 @@
     renderQueue();
   }
 
-  // Mid-Turn Steering 入口 B：把排队消息抽出，实时注入当前运行任务（手册 §三.2）
-  function injectQueuedAsSteer(id) {
-    if (!isBusy) { toast('当前没有运行中的任务，直接发送即可'); return; }
+  // 编辑排队任务内容（2026-12-17）：已入队的消息也能改——行内 textarea，保存同步 payload.message + displayMsg
+  function editQueueItem(id) {
+    if (id === runningJobId) { toast('执行中的任务不可编辑'); return; }
+    const item = document.querySelector(`.queue-item[data-id="${CSS.escape(id)}"]`);
+    const job = msgQueue.find(j => j.id === id);
+    if (!item || !job) return;
+    const textEl = item.querySelector('.q-text');
+    if (!textEl || item.querySelector('.q-edit-box')) return;
+    const orig = (job.payload && job.payload.message) || job.displayMsg || '';
+
+    const box = document.createElement('div');
+    box.className = 'q-edit-box';
+    const ta = document.createElement('textarea');
+    ta.value = orig;
+    box.appendChild(ta);
+    const btns = document.createElement('div');
+    btns.className = 'q-edit-btns';
+    const cancel = document.createElement('button');
+    cancel.className = 'btn-ghost'; cancel.textContent = '取消';
+    const save = document.createElement('button');
+    save.className = 'btn-primary'; save.textContent = '保存';
+    btns.appendChild(cancel); btns.appendChild(save);
+    box.appendChild(btns);
+
+    textEl.style.display = 'none';
+    textEl.parentNode.insertBefore(box, textEl.nextSibling);
+    ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+
+    const cleanup = () => { if (box.parentNode) box.parentNode.removeChild(box); textEl.style.display = ''; };
+    cancel.onclick = cleanup;
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); cleanup(); }
+      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); doSave(); }
+    });
+    const doSave = () => {
+      const val = ta.value;
+      if (!val.trim()) { toast('内容不能为空'); return; }
+      // 同步两处：payload.message 是真正发给后端的，displayMsg 是队列预览
+      if (job.payload) job.payload.message = val;
+      job.displayMsg = val;
+      cleanup();
+      renderQueue();   // 末尾 persistQueue 落盘
+      toast('已修改排队内容');
+    };
+    save.onclick = doSave;
+  }
+
+  // ⚡ 双态智能立即执行键（唯一入口）：
+  //   空闲(!isBusy) → 取出该条、落用户气泡、走普通发送直接执行；
+  //   运行中(isBusy) → 取出该条、走 Mid-Turn Steer 注入当前对话流。
+  // 绝不再出现"当前没有运行中的任务"这类拦截——任何状态点击都有确定行为。
+  function smartFireQueueItem(id) {
     const idx = msgQueue.findIndex(j => j.id === id);
     if (idx < 0 || id === runningJobId) return;
     const job = msgQueue[idx];
     const text = (job.displayMsg || (job.payload && job.payload.message) || '').trim();
     if (!text) return;
-    msgQueue.splice(idx, 1);
+    msgQueue.splice(idx, 1);          // 无论哪种态都先出队
     renderQueue();
-    sendSteerHint(text);
+    if (isBusy) {
+      sendSteerHint(text);            // 运行中：实时插话，下一轮思考立即带入
+      console.warn('[queue] ⚡ 运行中 → Steer 注入:', text.slice(0, 40));
+    } else {
+      // 空闲：把被点那条插回队首，直接 pumpQueue 执行。
+      // 不能走 sendMessage(payloadOverride)——它会 enqueue 到队尾再取队首，
+      // 导致"点第2项却执行了第1项"。
+      console.warn('[queue] ⚡ 空闲 → 立即发送:', text.slice(0, 40));
+      msgQueue.unshift(job);
+      pumpQueue();
+    }
   }
 
   function clearQueue() {
@@ -2293,6 +2712,46 @@
     toast._t = setTimeout(() => el.classList.remove('show'), 2200);
   }
 
+  // ---- 国风确认弹窗：替代浏览器原生 confirm（返回 Promise<boolean>）----
+  let _confirmResolve = null;
+  function askConfirm(message, options = {}) {
+    const mask = document.getElementById('confirmModal');
+    if (!mask) return Promise.resolve(false);
+    // 防重复：若已有弹窗在等待，先按取消收口
+    if (_confirmResolve) _confirmResolve(false);
+    const titleEl = document.getElementById('confirmTitle');
+    const msgEl = document.getElementById('confirmMsg');
+    const okBtn = document.getElementById('confirmOk');
+    const cancelBtn = document.getElementById('confirmCancel');
+    titleEl.textContent = options.title || '请确认';
+    // 去 emoji：把 ⚠️ 等统一换成国风警示符；保留换行（white-space:pre-wrap）
+    const clean = String(message || '').replace(/[⚠️✅❌⏹⏳🔍✍️🧠]/g, '').replace(/^\s*[\s、,，]+/, '');
+    msgEl.textContent = clean;
+    okBtn.textContent = options.okText || '确定';
+    cancelBtn.textContent = options.cancelText || '取消';
+    okBtn.classList.toggle('danger', !!options.danger);
+    mask.classList.add('open');
+    return new Promise(resolve => {
+      _confirmResolve = resolve;
+      const settle = (v) => {
+        if (!_confirmResolve) return;
+        const r = _confirmResolve; _confirmResolve = null;
+        mask.classList.remove('open');
+        document.removeEventListener('keydown', onKey, true);
+        r(v);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); settle(false); }
+        else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); settle(true); }
+      };
+      okBtn.onclick = () => settle(true);
+      cancelBtn.onclick = () => settle(false);
+      mask.onclick = (e) => { if (e.target === mask) settle(false); };
+      document.addEventListener('keydown', onKey, true);
+      okBtn.focus();
+    });
+  }
+
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
@@ -2503,7 +2962,7 @@
 
   async function banLearnedAuth(sigEncoded) {
     const sig = decodeURIComponent(sigEncoded);
-    if (!confirm('确定禁止该命令族全自动吗？\n' + sig + '\n\n禁止后立即从列表移除，下次会重新弹窗确认。')) return;
+    if (!await askConfirm('确定禁止该命令族全自动吗？\n' + sig + '\n\n禁止后立即从列表移除，下次会重新弹窗确认。', {danger:true, okText:'禁止'})) return;
     try {
       const res = await fetch('/api/learned-auth?sig=' + encodeURIComponent(sig), { method: 'DELETE' });
       const d = await res.json();
@@ -2514,7 +2973,7 @@
   }
 
   async function clearAllLearnedAuth() {
-    if (!confirm('确定禁止【全部】全自动授权吗？\n所有命令下次都会重新弹窗确认。')) return;
+    if (!await askConfirm('确定禁止【全部】全自动授权吗？\n所有命令下次都会重新弹窗确认。', {danger:true, okText:'全部禁止'})) return;
     try {
       const res = await fetch('/api/learned-auth?all=1', { method: 'DELETE' });
       const d = await res.json();
@@ -2628,7 +3087,7 @@
   });
 
   async function shutdownLLM() {
-    if (!confirm('确定关闭 LLM 与服务吗？关闭后此页面将停止工作，需重新双击启动脚本。')) return;
+    if (!await askConfirm('确定关闭 LLM 与服务吗？\n关闭后此页面将停止工作，需重新双击启动脚本。', {danger:true, okText:'关闭'})) return;
     try {
       await fetch('/api/shutdown', { method: 'POST' });
       toast('正在关闭 LLM…窗口可安全关闭');
@@ -2657,7 +3116,7 @@
     // 无桥（纯浏览器调试）时降级 HTTP API（可能 code=5，明确提示）。
     const api = window.pywebview && window.pywebview.api;
     if (api && typeof api.restart_backend === 'function') {
-      if (!confirm('确定重启工作台吗？模型重新加载约需 20 秒，页面会自动回到主界面。')) return;
+      if (!await askConfirm('确定重启工作台吗？\n模型重新加载约需 20 秒，页面会自动回到主界面。', {okText:'重启'})) return;
       llmStarting = true;
       const t = document.getElementById('llmPowerText');
       if (t) t.textContent = '重启中…';
@@ -2670,7 +3129,7 @@
       }
       return;
     }
-    if (!confirm('确定重启 LLM 吗？模型重新加载约需 20 秒；纯浏览器模式不稳定，建议用桌面壳重启。')) return;
+    if (!await askConfirm('确定重启 LLM 吗？\n模型重新加载约需 20 秒；纯浏览器模式不稳定，建议用桌面壳重启。', {okText:'重启'})) return;
     llmStarting = true;
     const t = document.getElementById('llmPowerText');
     if (t) t.textContent = '重启中…';
@@ -2777,6 +3236,51 @@
     const isOff = btn && btn.classList.contains('off');
     if (isOff) startLLM();
     else restartLLM();   // 2026-12-17：活着时改为重启（原 shutdownLLM 会连 Web 一起关）
+  }
+
+  // ================= 确认阈值配置（2026-12-17）=================
+  // 风险序 无<低<中<高<全部；实际风险>=阈值才提示。"全部"=哨兵级→全放行。
+  let _confirmThreshold = '中';
+  const _THRESHOLD_RANK = {'无':0,'低':1,'中':2,'高':3,'全部':4};
+
+  async function loadSettings() {
+    try {
+      const res = await fetch('/api/settings');
+      const d = await res.json();
+      _confirmThreshold = d.confirm_risk_threshold || '中';
+      renderThresholdUI();
+    } catch (e) { /* 配置拉取失败不阻塞主流程，用默认"中" */ }
+  }
+
+  async function setConfirmThreshold(v) {
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({confirm_risk_threshold: v}),
+      });
+      const d = await res.json();
+      if (!d.ok) { toast(d.error || '设置失败'); return; }
+      _confirmThreshold = v;
+      renderThresholdUI();
+      toast('确认阈值已设为：' + v + (v === '全部' ? '（所有命令直接执行）' : ''));
+    } catch (e) { toast('设置失败：' + e); }
+  }
+
+  function renderThresholdUI() {
+    document.querySelectorAll('.threshold-opt').forEach(el => {
+      el.classList.toggle('active', el.dataset.threshold === _confirmThreshold);
+    });
+    const hint = document.getElementById('thresholdHint');
+    if (hint) {
+      const desc = {
+        '全部': '所有命令直接执行、高风险不二次确认；仅格式化磁盘/删系统盘等真灾难仍强制弹卡（唯一例外）',
+        '高': '仅高风险（删除/对外发布）需确认',
+        '中': '中风险及以上需确认（默认）',
+        '低': '低风险及以上需确认',
+        '无': '所有命令都需确认（最严格）',
+      };
+      hint.textContent = desc[_confirmThreshold] || '';
+    }
   }
 
   async function loadCapabilities() {
@@ -3053,7 +3557,10 @@
     const btn = document.getElementById('sendBtn');
     const input = document.getElementById('msgInput');
     if (!rt.shutting_down && !rt.bye_pending) {
-      if (btn && !isBusy) btn.disabled = !unlocked;
+      // 不能带 !isBusy 守卫：刷新恢复时 setSendEnabled(false) 会在 runtimeUnlocked 仍为 false
+      // 的瞬间把主按钮锁死，若此处再因 isBusy 跳过解锁，按钮就永久灰着（哪怕模型早已就绪）。
+      // 运行中按钮是"加入队列"语义，本就该随就绪状态开合，与忙闲无关。
+      if (btn) btn.disabled = !unlocked;
       if (input) {
         if (!unlocked) input.placeholder = rt.llama_alive ? '记忆预热中，请稍候几秒…' : '模型加载中，约需 15-30 秒…';
         else input.placeholder = MSG_PLACEHOLDER;
@@ -3090,14 +3597,20 @@
     setGauge('ramNeedle', 'ramVal', 'ramSub', r.ram && r.ram.pct,
              r.ram ? `${r.ram.pct}%` : '—',
              r.ram ? `${r.ram.used_gib}/${r.ram.total_gib}G` : '—');
-    // 吐字速度：后端 8s 滑窗实测 token/s。满量程 80 t/s（实测调优后稳态 47、瞬时峰值 64.5，
-    // 取 ~1.25x 峰值余量，避免正常高速被 clamp 到红区误显示"过载"）。
-    // 空闲时后端返回 null → 显示 — 且指针归零（左端），不残留陈旧值。
-    const TPS_FULL_SCALE = 80;
-    const tps = (typeof r.tps === 'number' && isFinite(r.tps)) ? r.tps : null;
-    setGauge('tpsNeedle', 'tpsVal', 'tpsSub', tps === null ? 0 : tps / TPS_FULL_SCALE * 100,
+    // 生成速度第 4 表盘：四阶段状态机（吞字=prefill / 思考=thinking / 吐字=decode / 空闲=idle）。
+    // 阶段不同 → 满量程不同：prefill 实测 380~600 t/s（满量程 1200），decode 稳态 47 峰值 64.5（满量程 80）。
+    // 用各自量程换算百分比，避免高速 prefill 被 clamp 到红区、也避免 decode 低速时指针几乎不动。
+    const rate = (r && typeof r.rate === 'object' && r.rate) ? r.rate : null;
+    const phase = rate && rate.phase ? rate.phase : 'idle';
+    const tps = rate && typeof rate.tps === 'number' && isFinite(rate.tps) ? rate.tps : null;
+    const PHASE_SCALE = { prefill: 1200, thinking: 80, decode: 80 };
+    const fullScale = PHASE_SCALE[phase] || 80;
+    const nameEl = document.getElementById('tpsName');
+    if (nameEl) nameEl.textContent = (rate && rate.name) ? rate.name : '吐字';
+    setGauge('tpsNeedle', 'tpsVal', 'tpsSub',
+             tps === null ? 0 : tps / fullScale * 100,
              tps === null ? '—' : `${tps.toFixed(1)}`,
-             tps === null ? 'token/s' : `token/s`);
+             rate && rate.sub ? rate.sub : 'token/s');
     document.getElementById('resTime').textContent = (gpu || r.ram)
       ? new Date().toLocaleTimeString('zh-CN', { hour12: false }) : '采集不可用';
   }
@@ -3128,6 +3641,159 @@
       const powerBtn = document.getElementById('llmPowerBtn');
       if (powerBtn) { powerBtn.classList.add('off'); powerBtn.title = '服务已完全停止，请关闭窗口后重新双击 start_desktop.bat'; }
     }
+  }
+
+  // ===== 多会话选择器（短期会话层；长期记忆由后端 get_system_prompt 自动继承）=====
+  let _sessions = [];        // /api/sessions 返回的会话摘要列表
+  let _activeSid = '';       // 当前活跃会话 id
+
+  function _sessionGroup(label) {
+    return `<div class="session-group-label">${escapeHtml(label)}</div>`;
+  }
+  function _sessionTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso.replace(' ', 'T'));
+    if (isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const yest = new Date(now); yest.setDate(yest.getDate() - 1);
+    if (sameDay(d, now)) return '今天 ' + d.toTimeString().slice(0, 5);
+    if (sameDay(d, yest)) return '昨天 ' + d.toTimeString().slice(0, 5);
+    return (d.getMonth() + 1) + '/' + d.getDate();
+  }
+
+  async function loadSessions() {
+    try {
+      const res = await fetch('/api/sessions');
+      const data = await res.json();
+      if (!data.ok) return;
+      _sessions = data.sessions || [];
+      _activeSid = data.active_id || '';
+      const cur = _sessions.find(s => s.session_id === _activeSid);
+      const cap = document.getElementById('sessionCapTitle');
+      if (cap) cap.textContent = cur ? (cur.title || '会话') : '会话';
+      renderSessionMenu();
+    } catch (e) { /* 会话列表加载失败不阻断对话 */ }
+  }
+
+  function renderSessionMenu() {
+    const box = document.getElementById('sessionList');
+    if (!box) return;
+    const kw = (document.getElementById('sessionSearch')?.value || '').trim().toLowerCase();
+    const items = _sessions.filter(s => !kw || (s.title || '').toLowerCase().includes(kw));
+    if (!items.length) { box.innerHTML = '<div class="session-empty">无匹配会话</div>'; return; }
+    const groups = { '今天': [], '昨天': [], '更早': [] };
+    const now = new Date(), yest = new Date(now); yest.setDate(yest.getDate() - 1);
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    items.forEach(s => {
+      const d = new Date((s.updated_at || '').replace(' ', 'T'));
+      if (!isNaN(d.getTime()) && sameDay(d, now)) groups['今天'].push(s);
+      else if (!isNaN(d.getTime()) && sameDay(d, yest)) groups['昨天'].push(s);
+      else groups['更早'].push(s);
+    });
+    let html = '';
+    for (const label of ['今天', '昨天', '更早']) {
+      if (!groups[label].length) continue;
+      html += _sessionGroup(label);
+      groups[label].forEach(s => {
+        const active = s.session_id === _activeSid;
+        html += `<div class="session-item ${active ? 'active' : ''}" onclick="switchToSession('${escapeHtml(s.session_id)}')">
+          <span class="s-title">${escapeHtml(s.title || '会话')}</span>
+          <span class="s-meta">${escapeHtml(_sessionTime(s.updated_at))}</span>
+          <button class="s-act" title="重命名" onclick="event.stopPropagation();renameSessionPrompt('${escapeHtml(s.session_id)}')">✎</button>
+          <button class="s-act" title="删除" onclick="event.stopPropagation();deleteSession('${escapeHtml(s.session_id)}')">🗑</button>
+        </div>`;
+      });
+    }
+    box.innerHTML = html;
+  }
+
+  function toggleSessionMenu() {
+    const menu = document.getElementById('sessionMenu');
+    if (!menu) return;
+    const willShow = !menu.classList.contains('show');
+    if (willShow) {
+      // 按胶囊视口坐标定位浮层（fixed 定位，绕开 body overflow:hidden 的裁切）
+      const cap = document.getElementById('sessionCapsule');
+      if (cap) {
+        const r = cap.getBoundingClientRect();
+        menu.style.left = Math.max(8, r.left) + 'px';
+        menu.style.top = (r.bottom + 6) + 'px';
+      }
+    }
+    menu.classList.toggle('show', willShow);
+    if (willShow) { loadSessions(); setTimeout(() => document.getElementById('sessionSearch')?.focus(), 0); }
+  }
+  function closeSessionMenu() { document.getElementById('sessionMenu')?.classList.remove('show'); }
+  document.addEventListener('click', function (e) {
+    const picker = document.getElementById('sessionPicker');
+    const menu = document.getElementById('sessionMenu');
+    // menu 已移到 body 末尾：必须单独排除自身，否则点菜单项会被判为外部点击而先关闭
+    const inside = (picker && picker.contains(e.target)) || (menu && menu.contains(e.target));
+    if (!inside) closeSessionMenu();
+  });
+
+  async function switchToSession(sid) {
+    closeSessionMenu();
+    try {
+      const res = await fetch('/api/sessions/switch', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid })
+      });
+      const data = await res.json();
+      if (!data.ok) { toast(data.error || '切换失败'); return; }
+      _activeSid = data.active_id;
+      await loadSessions();
+      // 切换会话：先清空当前队列(避免串台)，再拉新会话的排队消息
+      msgQueue = []; runningJobId = null; renderQueue();
+      await restoreHistory();
+      await restoreQueue();
+      toast('已切换会话');
+    } catch (e) { toast('切换失败：' + e.message); }
+  }
+
+  async function newSession() {
+    closeSessionMenu();
+    try {
+      const res = await fetch('/api/sessions/new', { method: 'POST' });
+      const data = await res.json();
+      if (!data.ok) { toast('新建会话失败'); return; }
+      _activeSid = data.session_id;
+      await loadSessions();
+      msgQueue = []; runningJobId = null; renderQueue();   // 新会话队列为空，清空并持久化
+      const chatBox = document.getElementById('chatBox');
+      if (chatBox) chatBox.innerHTML = '<div class="msg-row bot"><div class="bubble">已开启新对话，长期记忆档案已自动继承。</div></div>';
+      toast('已开启新对话');
+    } catch (e) { toast('新建会话失败：' + e.message); }
+  }
+
+  async function renameSessionPrompt(sid) {
+    const s = _sessions.find(x => x.session_id === sid);
+    const title = window.prompt('重命名会话标题：', s ? (s.title || '') : '');
+    if (title === null) return;
+    try {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(sid), {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid, title: title })
+      });
+      const data = await res.json();
+      if (!data.ok) { toast('重命名失败'); return; }
+      await loadSessions();
+      toast('已重命名');
+    } catch (e) { toast('重命名失败：' + e.message); }
+  }
+
+  async function deleteSession(sid) {
+    if (!await askConfirm('确认删除该会话？此操作不可撤销。', {danger:true, okText:'删除'})) return;
+    try {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(sid), { method: 'DELETE' });
+      const data = await res.json();
+      if (!data.ok) { toast(data.error || '删除失败'); return; }
+      const wasActive = sid === _activeSid;
+      await loadSessions();
+      if (wasActive) await restoreHistory();
+      toast('已删除会话');
+    } catch (e) { toast('删除失败：' + e.message); }
   }
 
   // 清空对话统一入口：任何调用点都先走二次确认，确认后才真正清空（防误操作）
@@ -3197,7 +3863,109 @@
     }
   }
 
+  // ================= @点名浮层（2026-12-17）=================
   const msgInput = document.getElementById('msgInput');
+  let _mentionList = [];        // 候选缓存 [{id,name,badge,model,enabled,is_local}]
+  let _mentionSel = 0;          // 当前高亮索引
+  let _mentionActive = false;
+  const mentionPop = document.getElementById('mentionPop');
+
+  async function loadMentionables() {
+    if (_mentionList.length) return _mentionList;
+    try {
+      const res = await fetch('/api/mentionables');
+      const data = await res.json();
+      _mentionList = data.mentionables || [];
+    } catch (e) { _mentionList = []; }
+    return _mentionList;
+  }
+
+  function renderMentionPop(filter) {
+    const f = String(filter || '').toLowerCase();
+    const items = _mentionList.filter(m =>
+      !f || m.name.toLowerCase().includes(f) || m.id.toLowerCase().includes(f));
+    if (!items.length) { closeMentionPop(); return; }
+    if (_mentionSel >= items.length) _mentionSel = 0;
+    const hint = document.createElement('div');
+    hint.className = 'mp-hint';
+    hint.textContent = '选择要呼叫的成员（↑↓ 选择 · Enter 确认 · Esc 关闭）';
+    mentionPop.innerHTML = '';
+    mentionPop.appendChild(hint);
+    items.forEach((m, i) => {
+      const el = document.createElement('div');
+      el.className = 'mention-item ' + (m.is_local ? 'm-local' : 'm-cloud') +
+        (m.enabled ? '' : ' disabled') + (i === _mentionSel ? ' sel' : '');
+      el.dataset.id = m.id;
+      const avatar = document.createElement('span');
+      if (m.is_local) {
+        avatar.className = 'mi-avatar sender-avatar-img';
+        avatar.title = 'Agent';
+      } else {
+        avatar.className = 'mi-avatar';
+        avatar.textContent = '⚡';
+      }
+      const name = document.createElement('span');
+      name.className = 'mi-name';
+      name.textContent = m.name;
+      const model = document.createElement('span');
+      model.className = 'mi-model';
+      model.textContent = m.model || '';
+      el.append(avatar, name, model);
+      if (!m.enabled) {
+        const off = document.createElement('span');
+        off.className = 'mi-off';
+        off.textContent = '未启用';
+        el.appendChild(off);
+      }
+      el.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        insertMention(m);
+      });
+      mentionPop.appendChild(el);
+    });
+    mentionPop.classList.add('open');
+    _mentionActive = true;
+  }
+
+  function closeMentionPop() {
+    mentionPop.classList.remove('open');
+    mentionPop.innerHTML = '';
+    _mentionActive = false;
+    _mentionSel = 0;
+  }
+
+  function currentMentionQuery() {
+    const pos = msgInput.selectionStart;
+    const before = msgInput.value.slice(0, pos);
+    const at = before.lastIndexOf('@');
+    if (at < 0) return null;
+    const q = before.slice(at + 1);
+    // @后紧跟空格/换行 或 超长 → 视为普通@，不弹
+    if (/[\s]/.test(q) || q.length > 20) return null;
+    return { at, q };
+  }
+
+  function insertMention(m) {
+    if (!m.enabled) { toast('该顾问尚未启用，请在编制面板配置 Key'); return; }
+    const info = currentMentionQuery();
+    if (!info) { closeMentionPop(); return; }
+    const before = msgInput.value.slice(0, info.at);
+    const after = msgInput.value.slice(msgInput.selectionStart);
+    const insert = '@' + m.name + ' ';
+    msgInput.value = before + insert + after;
+    const caret = before.length + insert.length;
+    msgInput.setSelectionRange(caret, caret);
+    closeMentionPop();
+    msgInput.focus();
+  }
+
+  msgInput.addEventListener('input', async () => {
+    const info = currentMentionQuery();
+    if (!info) { closeMentionPop(); return; }
+    await loadMentionables();
+    renderMentionPop(info.q);
+  });
+
   msgInput.addEventListener('paste', (e) => {
     const items = (e.clipboardData || e.originalEvent.clipboardData).items;
     for (const item of items) {
@@ -3214,6 +3982,30 @@
   });
 
   msgInput.addEventListener('keydown', (e) => {
+    // @浮层开启时：↑↓ 选择 / Enter·Tab 确认 / Esc 关闭，不触发发送
+    if (_mentionActive) {
+      const items = [...mentionPop.querySelectorAll('.mention-item')];
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (items.length) {
+          _mentionSel = (e.key === 'ArrowDown')
+            ? (_mentionSel + 1) % items.length
+            : (_mentionSel - 1 + items.length) % items.length;
+          items.forEach((el, i) => el.classList.toggle('sel', i === _mentionSel));
+        }
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        if (items[_mentionSel]) {
+          const id = items[_mentionSel].dataset.id;
+          const m = _mentionList.find(x => x.id === id);
+          if (m) insertMention(m);
+        }
+        return;
+      }
+      if (e.key === 'Escape') { e.preventDefault(); closeMentionPop(); return; }
+    }
     if (e.key !== 'Enter') return;
     // 中文输入法组字中的 Enter 是"选字"，不能当发送
     if (e.isComposing || e.keyCode === 229) return;
@@ -3227,6 +4019,8 @@
       sendSteerHint();
       return;
     }
+    // 普通 Enter 一路走 sendMessage()：忙时它只入队不并发（见 sendMessage 末尾 + pumpQueue 的 isBusy 守卫），
+    // 即"加入队列"，不再有任何拦截分支。
     sendMessage();
   });
 
@@ -3287,40 +4081,40 @@
     meta = meta || {};
     if (kind === 'pending') {
       badge.className = 'output-status pending';
-      badge.textContent = '⏳ 正在输出中…';
+      badge.textContent = '正在输出…';
       badge.title = '模型正在生成回复';
     } else if (kind === 'turn') {
       // 多轮接力：新一轮 create 前推送，标出轮次与预填充体量，界面不再停在上一轮结尾像卡住
       badge.className = 'output-status active';
-      badge.textContent = `⚡ 第 ${meta.turn ?? 1} 轮推理启动：正在预填充上下文（约 ${meta.chars ?? 0} 字）...`;
+      badge.textContent = `第 ${meta.turn ?? 1} 轮 · 预填充上下文（约 ${meta.chars ?? 0} 字）`;
       badge.title = '本轮正在预填充（Prompt Processing）上下文，随后开始思考';
     } else if (kind === 'thinking') {
       badge.className = 'output-status active';
-      badge.textContent = `🧠 第 ${meta.turn ?? 1} 轮思考中...`;
+      badge.textContent = `第 ${meta.turn ?? 1} 轮 · 思考中`;
       badge.title = '模型正在思考推理';
     } else if (kind === 'activity') {
       badge.className = 'output-status active';
-      badge.textContent = `🔍 ${meta.text || '正在处理...'}`;
+      badge.textContent = `${meta.text || '正在处理'}`;
       badge.title = '模型正在执行读取/操作动作';
     } else if (kind === 'writing') {
       badge.className = 'output-status active';
-      badge.textContent = `✍️ 正在输出正文（已生成 ${meta.chars ?? 0} 字）...`;
+      badge.textContent = `输出正文 · ${meta.chars ?? 0} 字`;
       badge.title = '正文流式输出中';
     } else if (kind === 'done') {
       badge.className = 'output-status done';
-      badge.textContent = `✅ 输出完毕 · 总耗时 ${meta.elapsed ?? 0}s · 共 ${meta.chars ?? 0} 字`;
+      badge.textContent = `输出完毕 · ${meta.elapsed ?? 0}s · ${meta.chars ?? 0} 字`;
       badge.title = '本条回复已完整输出';
     } else if (kind === 'stopped') {
       badge.className = 'output-status stopped';
-      badge.textContent = '⏹ 已停止输出';
+      badge.textContent = '已停止输出';
       badge.title = '你主动停止了本次输出';
     } else if (kind === 'restored') {
       badge.className = 'output-status restored';
-      badge.textContent = '✅ 已完成';
+      badge.textContent = '已完成';
       badge.title = '历史记录：本条回复已输出完成';
     } else {
       badge.className = 'output-status ended';
-      badge.textContent = '⏹ 输出已结束';
+      badge.textContent = '输出已结束';
       badge.title = '输出已结束（异常收尾）';
     }
   }
@@ -3414,6 +4208,32 @@
     }
   }
 
+  // 解析用户消息开头的连续 > 引用行 → 拆成引用块 + 正文（Gemini 双层气泡用，纯展示不改 data）
+  function parseUserQuote(text) {
+    const src = String(text || '');
+    const lines = src.split('\n');
+    const quoteLines = [];
+    let i = 0;
+    // 开头连续引用行（含 '>' 空引用行）；允许 '>xxx' 与 '> xxx' 两种
+    for (; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^>\s?/.test(line)) {
+        quoteLines.push(line.replace(/^>\s?/, ''));
+      } else if (line.trim() === '' && quoteLines.length > 0) {
+        // 引用块内的空行：仅当后面还有引用行时才吞掉，否则视为引用结束
+        const next = lines[i + 1];
+        if (next !== undefined && /^>\s?/.test(next)) { quoteLines.push(''); continue; }
+        i++; break;
+      } else {
+        break;
+      }
+    }
+    if (!quoteLines.length) return {quote: '', body: src, hasQuote: false};
+    const quote = quoteLines.join('\n').replace(/\n+$/, '');
+    const body = lines.slice(i).join('\n').replace(/^\n+/, '');
+    return {quote, body, hasQuote: true};
+  }
+
   function appendMessage(role, text, toolLogs = [], reasoning = []) {
     const chatBox = document.getElementById('chatBox');
     const row = document.createElement('div');
@@ -3449,7 +4269,24 @@
       bubble.innerHTML = renderMarkdown(text);
     } else {
       bubble.className = 'bubble';
-      bubble.textContent = text;
+      // Gemini 双层：引用块拆出为独立引用条（上层），气泡只放用户正文（下层）
+      const parsed = parseUserQuote(text);
+      if (parsed.hasQuote) {
+        row.dataset.fullText = text;   // 完整原文供「修改」编辑用，展示层拆分不影响回滚链路
+        const ref = document.createElement('div');
+        ref.className = 'user-quote-ref';
+        ref.title = parsed.quote + '\n（点击展开/收起）';
+        ref.innerHTML = '<span class="ref-icon" aria-hidden="true">↳</span>';
+        const refText = document.createElement('div');
+        refText.className = 'ref-text';
+        refText.textContent = parsed.quote;
+        ref.appendChild(refText);
+        ref.onclick = () => ref.classList.toggle('expanded');   // 点击展开/收起全文
+        row.appendChild(ref);
+        bubble.textContent = parsed.body;
+      } else {
+        bubble.textContent = text;
+      }
     }
     row.appendChild(bubble);
     if (role === 'bot') { attachCopyButton(row, text); attachFeedbackButtons(row); }
@@ -3471,7 +4308,8 @@
     if (!row || row.dataset.editing === '1') return;
     const bubble = row.querySelector('.bubble');
     const actions = row.querySelector('.user-msg-actions');
-    const origText = bubble ? bubble.textContent : '';
+    // 双层引用气泡：展示层拆开了正文，但编辑要用完整原文（含引用），否则保存后引用丢失
+    const origText = row.dataset.fullText || (bubble ? bubble.textContent : '');
     const userTurnIndex = parseInt(row.dataset.userTurn || '0', 10);
 
     row.dataset.editing = '1';
@@ -3546,7 +4384,8 @@
     // hostRow：历史恢复时把卡片挂到已渲染好正文/时间线的同一行下方，
     // 避免再建新行导致「正文与卡片割裂」，也避免重复的思考/操作记录（正文行已渲染过）。
     const row = hostRow || document.createElement('div');
-    if (!hostRow) row.className = 'msg-row bot';
+    // 新建的确认卡行打专属 class：与上一消息拉开距离+淡墨分隔，明确是独立对话块
+    if (!hostRow) row.className = 'msg-row bot msg-row-action';
 
     if (!hostRow && reasoning && reasoning.length > 0) {
       const thought = document.createElement('details');
@@ -3632,14 +4471,14 @@
         learnBtn.innerHTML = IC.check + '<span>是，且以后同类免确认</span>';
         const riskLv = String(action.risk_level || '');
         learnBtn.title = '记录该命令族签名到授权账本；可随时在「全自动管理」页撤销。'
-          + (['中', '高'].includes(riskLv) ? '（该命令有风险，将二次确认）' : '');
-        learnBtn.onclick = () => {
-          // 2026-12-17：所有命令均可加入全自动；中/高风险需二次警示确认，防误点永久授权。
-          if (['中', '高'].includes(riskLv)) {
+          + (riskLv === '高' && _confirmThreshold !== '全部' ? '（高风险，将二次确认）' : '');
+        learnBtn.onclick = async () => {
+          // 2026-12-17 用户拍板分级：高风险才弹 modal 二次确认；中风险走审批卡本身即确认，不弹窗。
+          if (riskLv === '高' && _confirmThreshold !== '全部') {
             const warn = riskLv === '高'
               ? '⚠️ 高风险命令：该命令含对外发布或删除类动作，加入全自动后同类命令将【永久免确认】执行。\n\n确定要授权吗？'
               : '⚠️ 中风险命令：该命令会改动本地文件/状态，加入全自动后同类命令将免确认执行。\n\n确定要授权吗？';
-            if (!confirm(warn)) return;
+            if (!await askConfirm(warn, {danger: riskLv === '高', okText: '确认授权'})) return;
           }
           const sel = choiceSelected('是'); sel.push('__LEARN__');
           submitAction(learnBtn, sel, true);
@@ -3788,6 +4627,8 @@
     const chatBox = document.getElementById('chatBox');
     const row = document.createElement('div');
     row.className = 'msg-row bot';
+    // 刷新恢复：云端直出记录带 entry.sender → 名牌与左边框色随历史一并还原
+    if (entry.sender) applySenderBadge(row, entry.sender);
     const turns = entry.turns || [];
     const reasoning = entry.reasoning || [];
     const logs = entry.tool_logs || [];
@@ -3911,6 +4752,49 @@
       });
       autoScrollChat(true);   // 恢复历史：停在最新一条
     } catch (e) { /* 恢复失败不影响正常使用 */ }
+  }
+
+  // ==== 断点重放：刷新后接回正在执行的任务（方案A 2026-12-17）====
+  // 后端执行线程独立于连接继续跑、事件实时落盘；本函数拉取进行中 job 的历史事件，
+  // 补上 user 气泡（执行中途尚未入 display_log），建流式行，重放历史后续订阅增量——
+  // 与实时流共用 consumeSSE/handleEvent，渲染完全一致。
+  async function restoreActiveJob() {
+    try {
+      const stRes = await fetch('/api/status', {cache: 'no-store'});
+      const st = await stRes.json();
+      const jobs = st.active_jobs || [];
+      if (!jobs.length) return;
+      // 逐 job 恢复（通常只有1个；多 job 时串行避免 DOM 交错）
+      for (const jobId of jobs) {
+        const jdRes = await fetch(`/api/job/events?job_id=${encodeURIComponent(jobId)}`, {cache: 'no-store'});
+        const jd = await jdRes.json();
+        if (!jd.events || !jd.events.length) continue;
+        // 补 user 气泡：job_start 携带原始 user_text（任务结束才会入 display_log，此刻历史里没有）
+        const start = jd.events.find(e => e.type === 'job_start');
+        if (start && start.user_text) appendMessage('user', start.user_text);
+        // 建流式行，占住忙态防并发
+        // 恢复的 resume 任务不在 msgQueue 里（后端 job_id 与前端队列 id 是两套计数器）。
+        // 若直接把后端 job_id 塞进 runningJobId，会与前端 'q'+queueSeq 撞号 → renderQueue
+        // 把新入队的等待消息误当"执行中项"过滤掉 → 队列面板不显示（2026-12-17 bug）。
+        // 加前缀隔离命名空间：前端队列 id 永远不带此前缀，过滤不会误伤。
+        isBusy = true; runningJobId = 'resume:' + jobId; setSendEnabled(false);
+        const refs = createStreamingRow();
+        refs.row._lastJob = {payload: {message: (start && start.user_text) || ''}, displayMsg: (start && start.user_text) || ''};
+        try {
+          await consumeSSE({}, refs, '', {events: jd.events, jobId, afterSeq: jd.last_seq || 0});
+        } finally {
+          // 防御：若后端 job 仍在跑（subscribe 异常提前结束），保持忙态防止并发发送；
+          // 正常完成后才解锁。查一次 status 避免误判。
+          let stillRunning = false;
+          try {
+            const ck = await fetch('/api/status', {cache:'no-store'});
+            const ckd = await ck.json();
+            stillRunning = (ckd.active_jobs || []).includes(jobId);
+          } catch (e) {}
+          if (!stillRunning) { isBusy = false; runningJobId = null; setSendEnabled(true); }
+        }
+      }
+    } catch (e) { console.warn('[job-resume] 恢复失败，按普通刷新处理', e); }
   }
 
   // ==== 流式活性指示 ====
@@ -4106,6 +4990,89 @@
   // 建立流式占位行：活性条 + 交错时间线容器 + 全局最终答复气泡 + 工具栏。
   // 每轮的"思考→短结论→工具胶囊"在 consumeSSE 收到 turn_start 时动态追加为独立 .turn-block；
   // 底部 bubble 只承载最终答复（供复制/反馈/整体阅读），首字前隐藏。
+  // ================= LLM 正文提问 → 选项卡（2026-12-17）=================
+  // 严格识别（宁可漏放不可误放）：末段问句 + 确认问法 + 具体动作词 + 以问号收尾 + ≤120字。
+  // 只有全部命中才渲染卡片，避免把「你觉得怎么样？」这类普通反问误做成按钮。
+  const ASK_CONFIRM_RE = /(?:要我现在|要不要|需要我|是否需要|是否|可以吗|好吗|行吗)/;
+  const ASK_ACTION_RE = /(?:删|删除|移除|清理|创建|新建|下载|安装|覆盖|发布|执行|移动|改名|写入)/;
+
+  function detectAskQuestion(text) {
+    const raw = String(text || '').trim();
+    if (!raw || raw.length > 4000) return null;
+    // 取最后一段（按空行分段），排除整段就是问句但前面还有大段正文的情况
+    const paras = raw.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+    if (!paras.length) return null;
+    const last = paras[paras.length - 1];
+    if (last.length > 120) return null;
+    // 允许问号后带括号补充说明（截图原句「…删掉吗？（删除操作需要你确认）」）
+    if (!/[？?][^？?]{0,30}$/.test(last)) return null;
+    if (!ASK_CONFIRM_RE.test(last) || !ASK_ACTION_RE.test(last)) return null;
+    return last;
+  }
+
+  function renderAskCard(row, question, finalReply) {
+    if (!row || !question) return;
+    row.querySelectorAll('.ask-card').forEach(el => el.remove());
+    const card = document.createElement('div');
+    card.className = 'ask-card';
+    const q = document.createElement('div');
+    q.className = 'ask-q';
+    q.textContent = question;
+    const actions = document.createElement('div');
+    actions.className = 'ask-actions';
+    const yes = document.createElement('button');
+    yes.className = 'ask-btn yes'; yes.textContent = '是，继续执行';
+    const no = document.createElement('button');
+    no.className = 'ask-btn'; no.textContent = '否，暂不执行';
+    // 点击后把决策作为用户消息回送：仍走 LLM → 标准工具确认卡（4类风险二次把关），不绕过安全闸门
+    const answer = (ok) => {
+      if (card.classList.contains('handled')) return;
+      card.classList.add('handled');
+      yes.classList.add('handled'); no.classList.add('handled');
+      const msg = ok
+        ? '是，请继续执行你刚才提到的操作。'
+        : '不，取消刚才提到的操作，不要执行。';
+      msgInput.value = msg;
+      sendMessage();
+    };
+    yes.addEventListener('click', () => answer(true));
+    no.addEventListener('click', () => answer(false));
+    actions.append(yes, no);
+    card.append(q, actions);
+    // 插到工具条之前（正文与工具条之间），保持「正文→选项卡→工具条」的阅读顺序
+    const tools = row.querySelector(':scope > .msg-tools');
+    if (tools) row.insertBefore(card, tools); else row.appendChild(card);
+  }
+
+  // 群聊身份名牌：本地分身默认不显式标注（保持旧界面清爽），云端直出必标。
+  // 也支持显式传入本地身份（sender_id='embodied_local'）用于区分。
+  function applySenderBadge(row, sender) {
+    if (!row || !sender || !sender.sender_id) return;
+    row.querySelectorAll('.sender-badge').forEach(el => el.remove());
+    const isCloud = sender.sender_id !== 'embodied_local';
+    row.classList.toggle('cloud-sender', isCloud);
+    row.classList.toggle('local-sender', !isCloud);
+    const badge = document.createElement('div');
+    badge.className = 'sender-badge';
+    const avatar = document.createElement('span');
+    // 本地分身用 Agent 头像图片；云端顾问仍用各自 emoji 标识
+    if (!isCloud) {
+      avatar.className = 'sender-avatar-img';
+      avatar.title = 'Agent';
+    } else {
+      avatar.className = 'sender-avatar';
+      avatar.textContent = String(sender.sender_name || '').split(' ')[0] || '🤖';
+    }
+    const name = document.createElement('span');
+    name.className = 'sender-name';
+    name.textContent = String(sender.sender_name || sender.sender_id).replace(/^\S+\s/, '');
+    const model = document.createElement('span');
+    model.className = 'sender-model';
+    model.textContent = sender.model_tag || '';
+    badge.append(avatar, name, model);
+    row.insertBefore(badge, row.firstChild);
+  }
+
   function createStreamingRow() {
     const chatBox = document.getElementById('chatBox');
     const row = document.createElement('div');
@@ -4155,7 +5122,9 @@
 
   // 消费 SSE 流：thinking 增量 → 思考区；content 增量 → 正文区；tool/done/error → 收尾
   // url 可选：默认 /api/chat/stream；审批/选择卡片提交传 /api/action/stream 复用同一渲染管线。
-  async function consumeSSE(payload, refs, url = '/api/chat/stream') {
+  // resume 可选（2026-12-17 断点重放）：{events:[历史事件], jobId, afterSeq}
+  // 传入时不重新 POST 执行（避免重复跑），而是重放 events 后 GET /api/job/subscribe 续订阅增量。
+  async function consumeSSE(payload, refs, url = '/api/chat/stream', resume = null) {
     const {bubble} = refs;
     const chatBox = document.getElementById('chatBox');
     let thinkingText = '';
@@ -4184,10 +5153,15 @@
 
     startLiveness(refs);   // 从发起请求那刻开始计时，网络慢/模型长思考都能看见"还活着"
     streamAbort = new AbortController();
-    const res = await fetch(url, {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload), signal: streamAbort.signal
-    });
+    // resume 模式：GET 续订阅端点（不重新执行任务）；正常模式：POST 启动新 job
+    const reqOpt = resume
+      ? {method: 'GET', signal: streamAbort.signal}
+      : {method: 'POST', headers: {'Content-Type': 'application/json'},
+         body: JSON.stringify(payload), signal: streamAbort.signal};
+    const reqUrl = resume
+      ? `/api/job/subscribe?job_id=${encodeURIComponent(resume.jobId)}&after_seq=${resume.afterSeq || 0}`
+      : url;
+    const res = await fetch(reqUrl, reqOpt);
     if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
 
     const reader = res.body.getReader();
@@ -4196,6 +5170,7 @@
     const handleEvent = (ev) => {
       noteLiveness(ev);   // 任意事件（含 heartbeat）都刷新"连接活着"的时间戳
       if (ev.type === 'heartbeat') return;   // 心跳只用于活性判定，不进入正文/思考内容
+      if (ev.type === 'job_start') return;   // 任务起点仅 resume 时用于补 user 气泡，不进流式正文（由 restoreActiveJob 处理）
       // 2026-12-17：命令加入全自动后，后端推事件 → 即时刷新「全自动管理」缓存，
       // 用户无需转到该 tab 才看到新授权；当前筛选态保持不变。
       if (ev.type === 'learned_auth_updated') {
@@ -4275,6 +5250,14 @@
         scheduleQueueFlush();
       }
     };
+
+    // 断点重放（必须在 handleEvent 定义之后——const 有 TDZ，定义前访问抛 ReferenceError）。
+    // 与实时流共用同一 handleEvent，渲染完全一致；fetch 已发起但首个实时事件到达前会先同步重放完。
+    if (resume && Array.isArray(resume.events)) {
+      resume.events.forEach(ev => {
+        if (ev && ev.type !== 'heartbeat') handleEvent(ev);
+      });
+    }
 
     while (true) {
       const {value, done} = await reader.read();
@@ -4361,6 +5344,13 @@
     // 铁律1：回复正文不做 [快速应答]/[深度推理] 前缀注入——前缀只制造差异、诱发重影。
     // 模式标记由 setOutputStatus 徽章单独承载，正文保持纯净。
     const finalReply = doneData.reply || contentText;
+    // 群聊身份名牌：云端直出/本地分身显式身份 → 顶部渲染头像+昵称+模型角标
+    if (doneData && doneData.sender) applySenderBadge(refs.row, doneData.sender);
+    // LLM 正文末尾提出确认式问题时 → 渲染可点击选项卡（点击后回送决策，仍走标准工具确认）
+    if (doneData && doneData.status === 'done') {
+      const askQ = detectAskQuestion(finalReply);
+      if (askQ) renderAskCard(refs.row, askQ, finalReply);
+    }
 
     if (pureDirect) {
       // 纯直接问答：整条时间线（含"第1轮·本轮无思考"区块）一律不渲染，只留一个干净气泡。
@@ -4467,12 +5457,15 @@
     // 用户主动发送（按钮/回车）= 解除"停止"造成的队列暂停，恢复正常自动出队。
     if (autoQueuePaused) { autoQueuePaused = false; renderQueue(); }
 
-    let text = msgInput.value.trim();
+    // 引用芯片：发送时把 > 引用块拼到用户指令前面（输入框本身始终干净）
+    const quotePrefix = formatPendingQuote();
+    let text = quotePrefix + msgInput.value.trim();
     if (attachedPaths.length > 0) {
       const pathLines = attachedPaths.map(p => `[选中本地路径: ${p}]`).join('\n');
       text = text ? `${text}\n\n${pathLines}` : pathLines;
     }
     if (!text && attachedImages.length === 0) return;
+    if (quotePrefix) clearPendingQuote();   // 已发出 → 清空并隐藏引用芯片
 
     const displayMsg = text + (attachedImages.length ? `\n[已附带 ${attachedImages.length} 张图片]` : '');
     // 不再入队即显示用户气泡：消息真正轮到执行（进入思考）时才由 pumpQueue 渲染，
@@ -4485,6 +5478,9 @@
     renderAttachments();
 
     enqueueJob(payload, displayMsg, opts.urgent);
+    // 运行中投递（按钮已切为"加入队列" / 普通 Enter）——pumpQueue 会被 isBusy 挡住，
+    // 这条只是安静排队，当前任务结束后由统一收口自动接力。
+    if (isBusy) console.warn('[queue] 运行中投递 → 已加入队列（当前任务结束后自动接力）:', displayMsg.slice(0, 40));
     pumpQueue();
   }
 
@@ -4530,29 +5526,31 @@
     }
   }
 
-  // 队列自动消费的统一收口：任何执行路径结束（普通消息 / 卡片续跑）都调这里。
-  // 守卫三重：① 没有任务在跑 ② 没有等待用户拍板的卡片 ③ 用户没按过"停止"暂停出队。
-  // 取出队首后立即 sendMessage 发出（payload 原样透传，不经过输入框，避免丢 deep_think 等字段）。
+  // 队列自动消费的唯一收口。三条触发源：① 上一条 finally ② 页面刷新恢复 ③ ⚡ 手动。
+  // 发车条件：队列非空 && !isBusy && !stopping && !autoQueuePaused && 无待拍板卡片 && runtime 就绪。
+  // 任何一条不满足都在 console.warn 打印原因——便于一眼定位"显示即将执行却不发车"的卡点。
 
   function hasPendingActionCard() {
-    // 只认"最新一张"卡片是否为待拍板态：历史恢复会还原大量旧卡片（按钮仍可点），
-    // 若全页 any() 扫描会把陈年卡片也算作待决策，导致队列守卫永久为真 → 队列卡死。
-    // 用户当前真正要拍板的永远是最后一张；submitAction 提交时会把该卡所有控件 disabled。
-    const cards = document.querySelectorAll('.action-card');
+    // 只认"最新一张"是否待拍板；历史卡带 .action-card-restored 且按钮 disabled，必须排除，
+    // 否则全页 any() 会把陈年卡片算作待决策 → 守卫永久为真 → 队列卡死。
+    const cards = document.querySelectorAll('.action-card:not(.action-card-restored)');
     if (!cards.length) return false;
     const last = cards[cards.length - 1];
-    return Array.from(last.querySelectorAll('button, input')).some(el => !el.disabled);
+    return Array.from(last.querySelectorAll('button')).some(el => !el.disabled);
   }
 
   function flushNextQueuedMessage() {
-    if (isBusy || stopping || autoQueuePaused) return;   // 有任务在跑 / 正在停止 / 手动暂停 → 不出队
-    if (hasPendingActionCard()) return;                  // 有等待拍板的卡片 → 不抢在用户决策前发下一条
     if (!msgQueue.length) { renderQueue(); return; }     // 队列空 → 收起队列栏
-    const job = msgQueue.shift();                        // 取队首（置顶/插队顺序已在入队时排好）
-    renderQueue();
-    // 直接走 sendMessage 的 payload 透传分支：把队首的完整 payload 原样投递，
-    // 不经输入框重建（否则 deep_think/show_think/image_paths 会丢），displayMsg 也沿用入队时的口径。
-    sendMessage({payloadOverride: job.payload, displayMsgOverride: job.displayMsg});
+    if (isBusy)        { console.warn('[queue] 跳过：isBusy=true（有任务在跑）'); return; }
+    if (stopping)      { console.warn('[queue] 跳过：stopping=true（正在停止）'); return; }
+    if (autoQueuePaused) { console.warn('[queue] 跳过：autoQueuePaused=true（手动暂停）'); return; }
+    if (!runtimeUnlocked) { console.warn('[queue] 跳过：runtime 未就绪（LLM 加载中/关闭中）'); return; }
+    if (hasPendingActionCard()) { console.warn('[queue] 跳过：存在待拍板卡片'); return; }
+    // 直接启动队首，绝不再 shift → sendMessage 重新入队：
+    // 那条绕圈会把队首挪到队尾，多任务接力时顺序变成 [C,D,B]，且换 id 破坏置顶语义。
+    // pumpQueue 取 msgQueue[0] 执行、finally 按 id 精确移除，顺序与 id 都保持不变。
+    console.warn('[queue] ✅ 自动发车:', (msgQueue[0].displayMsg || '').slice(0, 40));
+    pumpQueue();
   }
 
   function scheduleQueueFlush() {
@@ -4591,7 +5589,17 @@
     const stop = document.getElementById('stopBtn');
     const steer = document.getElementById('steerBtn');
     if (steer) steer.classList.toggle('visible', !on);   // 运行中才显示插话按钮
-    if (btn) btn.disabled = !on;
+    if (btn) {
+      // 运行中(on=false)不再禁用主按钮，而是切换为「加入队列」语义：
+      // sendMessage() 本身就是"一律入队 + pumpQueue"，而 pumpQueue 在 isBusy 时直接 return，
+      // 因此运行中点击/Enter 天然是排队，不会并发起第二个 job。只有模型未就绪才禁用。
+      const sendIco = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/></svg>';
+      btn.disabled = !runtimeUnlocked;
+      btn.innerHTML = on ? sendIco + '发送' : sendIco + '加入队列';
+      btn.title = on
+        ? '直接发送（队列为空时立即执行，忙时自动排队）'
+        : '运行中：把输入框内容追加到队列，当前任务结束后自动接力执行';
+    }
     // 只有在执行中才显示“停止”；停止请求发出后置灰防重复点击
     if (stop) {
       stop.style.display = on ? 'none' : '';
@@ -4603,9 +5611,40 @@
   setupChatResizeFollow();                // 内容异步增高时(表格/高亮/图片)自动补齐滚底
   refreshStatus();
   loadCapabilities();                     // 能力为默认标签，首屏即加载（原 profile 默认标签已移除）
-  restoreHistory();                       // 续接上次对话：拉取会话快照并还原气泡
+  loadSettings();                         // 确认阈值：决定高风险是否二次确认 + 渲染阈值配置 UI
+  loadSessions();                         // 多会话：拉取会话列表填充顶栏胶囊
+  // 刷新恢复串行：先还原已完成历史，再接回进行中任务（避免两者并发操作 chatBox 导致 DOM 交错）。
+  // 整包放 IIFE 不阻塞启动：restoreActiveJob 会 await 到任务跑完（可能几分钟），不能挡骨架屏移除。
+  (async () => {
+    await restoreHistory();
+    await restoreQueue();        // 恢复排队消息（在 active job 恢复前，runningJobId 尚未占用）
+    await restoreActiveJob();
+    // 任务已完成 / 页面刷新恢复完毕：延迟 500ms 等 DOM 与状态稳定后，强制补一次队列发车。
+    // 恢复态下没有任何"上一条 finally"事件，这里是唯一的自动消费触发点。
+    setTimeout(() => {
+      console.warn('[queue] 刷新恢复后自检：队列=' + msgQueue.length + ' isBusy=' + isBusy +
+                   ' runtimeUnlocked=' + runtimeUnlocked + ' autoQueuePaused=' + autoQueuePaused);
+      flushNextQueuedMessage();
+    }, 500);
+  })();
   startHeartbeat();                       // 心跳：浏览器关掉 → 服务端宽限后自动关 LLM
   setInterval(refreshStatus, 3000);       // 状态灯实时刷新（含关闭倒计时）
+
+  // 第 4 表盘高频刷新（0.5s）：只拉轻量 /api/rate，不碰 GPU/RAM，实现吞字/思考/吐字实时计速。
+  // 复用 paintResources 的完整渲染（它读 r.rate），仅在 _lastResources 已有 GPU/RAM 数据时合并，
+  // 首屏尚未拉到 resources 时跳过——避免 0.5s 轮询把 GPU/RAM 显示成 —。
+  async function refreshRate() {
+    try {
+      const res = await fetch('/api/rate', { cache: 'no-store' });
+      const data = await res.json();
+      if (!data || !data.rate) return;
+      if (_lastResources && typeof _lastResources === 'object') {
+        _lastResources = { ..._lastResources, rate: data.rate, tps: data.rate.tps };
+        paintResources(_lastResources);
+      }
+    } catch (e) { /* 高频轮询失败静默，3s 的 refreshStatus 会兜底 */ }
+  }
+  setInterval(refreshRate, 500);
 
   // 首屏骨架屏淡出（2026-12-16）：等首帧渲染完成后再移除，消除 load_url 后的白屏观感。
   (function hideBootSplash() {
@@ -4631,6 +5670,43 @@
       }
     }
   });
+
+  // ===== 独立引用芯片状态（Quote Chip，2026-12-17）=====
+  // 划词引用不再塞 textarea；多段引用追加到 pendingQuoteText，发送时格式化为 > 引用拼到问题前。
+  let pendingQuoteText = '';
+
+  function renderPendingQuote() {
+    const bar = document.getElementById('quotedChipBar');
+    const txt = document.getElementById('quotedChipText');
+    if (!bar || !txt) return;
+    if (!pendingQuoteText.trim()) {
+      bar.classList.remove('show');
+      txt.textContent = ''; txt.title = '';
+      return;
+    }
+    // 预览：换行压成 " / "，让 2 行截断展示多段引用摘要；悬停 title 看全文
+    txt.textContent = pendingQuoteText.split(/\r?\n/).filter(Boolean).join(' / ');
+    txt.title = pendingQuoteText;
+    bar.classList.add('show');
+  }
+
+  function appendPendingQuote(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    pendingQuoteText = pendingQuoteText ? `${pendingQuoteText}\n${t}` : t;
+    renderPendingQuote();
+  }
+
+  function clearPendingQuote() {
+    pendingQuoteText = '';
+    renderPendingQuote();
+  }
+
+  // 发送前调用：把引用格式化为每行 > 前缀的 Markdown 引用块，末尾空行分隔
+  function formatPendingQuote() {
+    if (!pendingQuoteText.trim()) return '';
+    return pendingQuoteText.split(/\r?\n/).map(line => `> ${line}`).join('\n') + '\n\n';
+  }
 
   // ===== 划词引用浮动气泡（2026-12-17，纯前端零后端）=====
   // 关键修正：真实消息容器是 #chatBox / .chat-viewport / .msg-row / .bubble，
@@ -4694,18 +5770,13 @@
     // 防止点击气泡时提前清除页面选区
     popover.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
 
-    // 点击「引用到对话框」：Markdown 引用块追加到底部输入框并聚焦光标到末尾新行
+    // 点击「引用到对话框」：追加到独立引用芯片（不再塞 textarea，保持输入框干净）
     btnQuote.addEventListener('click', () => {
-      const textarea = getMainTextarea();
       const quoteText = cachedSelectedText.trim();
-      if (!textarea || !quoteText) { hidePopover(); return; }
-      const quotedBlock = quoteText.split(/\r?\n/).map(line => `> ${line}`).join('\n');
-      const existing = textarea.value;
-      const prefix = existing && !existing.endsWith('\n') ? `${existing}\n\n` : (existing ? `${existing}\n` : '');
-      textarea.value = `${prefix}${quotedBlock}\n\n`;
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));  // 触发自适应撑高
-      textarea.focus();
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      if (!quoteText) { hidePopover(); return; }
+      appendPendingQuote(quoteText);
+      const textarea = getMainTextarea();
+      if (textarea) textarea.focus();   // 引用后光标回到输入框，用户直接写指令
       const sel = window.getSelection();
       if (sel) sel.removeAllRanges();
       hidePopover();
@@ -4761,6 +5832,24 @@
     <button type="button" id="btnQuoteToInput" class="selection-quote-btn">💬 引用到对话框</button>
     <span class="selection-quote-divider"></span>
     <button type="button" id="btnQuoteCopy" class="selection-quote-btn">📋 复制</button>
+  </div>
+
+  <!-- 会话切换浮层：挂 body 末尾（根层叠上下文），避开 topbar 的 backdrop-filter 造成的层叠陷阱（2026-12-17） -->
+  <div class="session-menu" id="sessionMenu">
+    <input class="session-search" id="sessionSearch" placeholder="搜索会话标题…" oninput="renderSessionMenu()">
+    <div id="sessionList"></div>
+  </div>
+
+  <!-- 国风确认弹窗（替代浏览器原生 confirm） -->
+  <div class="modal-mask" id="confirmModal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-title" id="confirmTitle">请确认</div>
+      <div class="modal-msg" id="confirmMsg"></div>
+      <div class="modal-actions">
+        <button type="button" class="modal-btn cancel" id="confirmCancel">取消</button>
+        <button type="button" class="modal-btn ok" id="confirmOk">确定</button>
+      </div>
+    </div>
   </div>
 </body>
 </html>
