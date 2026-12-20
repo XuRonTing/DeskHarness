@@ -15,13 +15,15 @@ from collections import deque
 import urllib.request
 import urllib.error
 from datetime import date, datetime
+import difflib
 from io import BytesIO
 from pathlib import Path
 
 # 拟人浏览器自动化工具（懒加载：import 不启动浏览器，首次调用才启动独立 Chrome 窗口）
 from browser_tool import (
     browser_open, browser_click, browser_type, browser_select,
-    browser_scroll, browser_press_key, browser_close, get_element_description,
+    browser_scroll, browser_press_key, browser_upload, browser_eval, browser_click_text,
+    browser_normalize, browser_tab_list, browser_tab_select, browser_close, get_element_description,
 )
 # 联网工具（本地 SearXNG 搜索 + 网页抓取；纯标准库、无外部 API/账号）
 from web_tool import web_search, web_fetch
@@ -30,9 +32,12 @@ from web_tool import web_search, web_fetch
 from desktop_tool import (
     desktop_snapshot, desktop_click, desktop_click_xy, desktop_type,
     desktop_hotkey, desktop_scroll, get_desktop_control_desc,
-    save_app_playbook,
+    refocus_desktop_target, save_app_playbook,
 )
 from graphify_tool import sync_knowledge_graph, query_knowledge_graph
+
+# 轻量版 Hindsight 长期记忆引擎（Retain/Recall/Reflect；纯明文，零额外依赖）
+import memory_manager as _memory
 
 # ================= 1. 核心配置（llama.cpp 直连，16GB 显存调优） =================
 # 2026-12-16 21:45 上线 Qwen4：此名必须与 Ollama 注册名一致（qwen4:35b，带冒号 tag），
@@ -44,7 +49,7 @@ MODEL_NAME = "qwen4:35b"
 # 联动推导（勿硬编码）：CONTEXT_BUDGET_CHARS=65536、HISTORY_TRIGGER_CHARS=21845、
 # TOKEN_INPUT_LIMIT=29200、PROFILE_SEARCH_BUDGET=8192、IMAGE_ARCHIVE_BUDGET=4096，全随本值。
 NUM_CTX = 32768
-MAX_TOOL_OUTPUT_CHARS = 4500       # 单次工具输出截断上限（与 local_agent.py 口径一致）
+MAX_TOOL_OUTPUT_CHARS = 16000      # 单次工具输出截断上限（与 local_agent.py 口径一致）
 PROFILE_CHAR_LIMIT = 4000          # 画像字数上限（唯一真源）：prompt / update_profile / schema / 前端 共用
 SUMMARY_TRIGGER_COUNT = 14         # 历史压缩触发条件之一：消息超过 14 条（短消息对话兜底）
 KEEP_RECENT_MESSAGES = 4           # 压缩时保留最近 4 条原始消息
@@ -87,6 +92,10 @@ TOKEN_IMAGE_COST = 512   # 与 IMAGE_ARCHIVE_BUDGET 同源（n_ubatch=512 限制
 PROACTIVE_TOKEN_RATIO = 0.7
 PROACTIVE_TOKEN_LIMIT = int(NUM_CTX * PROACTIVE_TOKEN_RATIO)
 RECENT_TURNS_KEEP = 6
+# Reflect 反思阈值：从 RECENT_TURNS_KEEP 推导（4 轮常驻上下文的碎片量），绝不写死魔数。
+# 注入给 memory_manager（本模块不反向 import 它，避免循环依赖）。
+MEMORY_REFLECT_THRESHOLD = RECENT_TURNS_KEEP * 4
+_memory.set_reflect_threshold(MEMORY_REFLECT_THRESHOLD)
 # 500 原地自愈重试次数（用户拍板最多 2 次；1 次失败为偶发，2 次后仍失败说明非上下文问题，如实报错）
 MAX_HTTP500_SELF_HEAL = 2
 
@@ -409,7 +418,38 @@ _SANITIZE_PATTERNS = (
     (re.compile(r'(?i)\b(api[_-]?key|secret|token|password|cookie)\b\s*[:=]\s*[\'"]?[^\s\'";,]+[\'"]?'), r'\1=[已脱敏]'),
     (re.compile(r'(?i)sk-[A-Za-z0-9_-]{8,}'), '[密钥已脱敏]'),
     (re.compile(r'(?i)(learned_auth|fact_ledger|个人总结|ron_os|my_profile)\.(jsonl|md|txt|bak)'), '[本地账本]'),
+    # ===== 2026-07-29 补全：账本文件名 / 画像 / 经验库 / 事实账本 =====
+    (re.compile(r'(?i)(lessons_learned|confirmed_facts|待确认)\.(jsonl|md|txt|bak)'), '[本地账本]'),
+    (re.compile(r'(?i)my_profile\.(md|txt|bak)'), '[用户画像]'),
+    (re.compile(r'(?i)(个人画像|用户画像|个人档案|数字分身画像)'), '[用户画像]'),
+    (re.compile(r'(?i)(经验库|错题本|lessons_learned)'), '[经验库]'),
+    (re.compile(r'(?i)(事实账本|confirmed_facts|已确认事实)'), '[事实账本]'),
 )
+
+
+# ===== Large-file cloud fast-read delegation rule (user-mandated, 2026-07-29) =====
+# For NON-SENSITIVE files >10K chars: delegate a one-shot masked fast-read to the cloud
+# advisor instead of paging through locally. Sensitive ledgers (learned_auth / fact_ledger /
+# my_profile / lessons_learned / ron_os / credential-bearing paths) are NEVER eligible --
+# local read only. Masking before send is guaranteed by _sanitize_for_cloud on the outbound path.
+LARGE_FILE_CLOUD_READ_THRESHOLD = 10_000          # chars; above this consider cloud fast-read
+LARGE_FILE_LOCAL_READ_MAX_PASSES = 2              # local paging limit before delegating to cloud
+# 云端单次速读可承载字符上限：与上下文预算同口径 NUM_CTX*2（32768*2=65536 字），
+# 保守覆盖云端 64K 上下文且留 system+回复余量；超限截断并明确提示分段，禁止静默失败。
+CLOUD_READ_MAX_CHARS = NUM_CTX * 2
+CLOUD_READ_SENSITIVE_PAT = re.compile(
+    r'(learned_auth|fact_ledger|my_profile|lessons_learned|ron_os|password|secret|token|cookie|api[_-]?key)',
+    re.IGNORECASE)
+
+
+def should_delegate_cloud_read(path, text_len: int) -> tuple[bool, str]:
+    """User rule: >10K chars & non-sensitive -> delegate cloud fast-read (one shot)."""
+    if not isinstance(text_len, int) or text_len < LARGE_FILE_CLOUD_READ_THRESHOLD:
+        return False, "below threshold"
+    if CLOUD_READ_SENSITIVE_PAT.search(str(path or "")):
+        return False, "sensitive file -- local read only"
+    return True, (f"{text_len} chars > {LARGE_FILE_CLOUD_READ_THRESHOLD}, "
+                  "non-sensitive -> delegate cloud fast-read")
 
 
 def _sanitize_for_cloud(text: str) -> str:
@@ -436,8 +476,109 @@ def _cloud_advisor_enabled(advisor_id: str) -> tuple[bool, dict, str]:
     return True, adv, ""
 
 
+# ===== 云端 LLM Token 账本（单点归属：唯一出站出口 call_cloud_advisor 埋点）=====
+# 设计红线（2026-12-18）：
+#   ① 一处埋点全链路覆盖（@点名 / 副驾三闸门 / 主动求助），不在各调用点重复记账；
+#   ② 缓存命中(CACHE_HIT)没有真实出站 → 不计费，否则账单虚高；
+#   ③ 响应无 usage 时按字符估算并标 estimated=true，估算口径含 system+user 全文（不漏大头）；
+#   ④ 按日累加、原子写，线程安全（云端调用可能在 thread 里）；只保留最近 N 天防膨胀。
+CLOUD_USAGE_FILE = BASE_DIR / "cloud_usage_ledger.json"
+_USAGE_LOCK = threading.Lock()
+_USAGE_KEEP_DAYS = 30   # 账本保留天数（运维容量约束，非业务阈值；超期日自动裁剪）
+
+
+def _load_usage_ledger() -> dict:
+    try:
+        if CLOUD_USAGE_FILE.exists():
+            d = json.loads(CLOUD_USAGE_FILE.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_usage_ledger(ledger: dict):
+    tmp = CLOUD_USAGE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(CLOUD_USAGE_FILE)
+
+
+def record_cloud_usage(advisor_id: str, signal: str,
+                       usage: dict | None, prompt_chars: int, reply_chars: int,
+                       source: str = "mention") -> dict:
+    """记一笔云端调用（仅在真实出站成功时调用；缓存命中由调用方跳过）。
+    返回本次记账的 {prompt_tokens, completion_tokens, estimated}。
+    """
+    u = usage if isinstance(usage, dict) else {}
+    p = u.get("prompt_tokens")
+    c = u.get("completion_tokens")
+    # 精确优先：仅当两侧都是正整数（>0）才采信中转 API 的 usage；
+    # 只要读到空/None/0/非整数，任一侧无效即整笔兜底估算，确保"有消耗绝不记 0"。
+    # 注意 bool 是 int 子类，需显式排除 True/False，避免 usage 返回 true 被当 1 token。
+    _valid = (lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0)
+    estimated = not (_valid(p) and _valid(c))
+    if estimated:
+        # 统一估算公式 math.ceil(总字符 / 1.8)：
+        # 中英混排保守约 1.8 字符/token（中文~1.5、英文~4，取偏中值），向上取整防低估。
+        # 入参口径由调用方保证：prompt_chars=system+user 全文，reply_chars=完整回复。
+        p = max(1, math.ceil(int(prompt_chars) / 1.8))
+        c = max(1, math.ceil(int(reply_chars) / 1.8))
+    day = date.today().isoformat()
+    with _USAGE_LOCK:
+        ledger = _load_usage_ledger()
+        d = dict(ledger.get(day) or {})
+        d["prompt_tokens"] = int(d.get("prompt_tokens", 0)) + int(p)
+        d["completion_tokens"] = int(d.get("completion_tokens", 0)) + int(c)
+        d["calls"] = int(d.get("calls", 0)) + 1
+        if estimated:
+            d["estimated_calls"] = int(d.get("estimated_calls", 0)) + 1
+        # 来源维度（副驾巡检 / @点名 / 主动求助）
+        src = dict(d.get("by_source") or {})
+        s = str(source or "mention")
+        src[s] = int(src.get(s, 0)) + int(p) + int(c)
+        d["by_source"] = src
+        # 顾问维度
+        adv = dict(d.get("by_advisor") or {})
+        aid = str(advisor_id or "unknown")
+        a = dict(adv.get(aid) or {})
+        a["tokens"] = int(a.get("tokens", 0)) + int(p) + int(c)
+        a["calls"] = int(a.get("calls", 0)) + 1
+        adv[aid] = a
+        d["by_advisor"] = adv
+        ledger[day] = d
+        # 裁剪超期日，防账本无限膨胀
+        if len(ledger) > _USAGE_KEEP_DAYS:
+            for old in sorted(ledger)[:-_USAGE_KEEP_DAYS]:
+                ledger.pop(old, None)
+        _save_usage_ledger(ledger)
+    return {"prompt_tokens": int(p), "completion_tokens": int(c), "estimated": bool(estimated)}
+
+
+def get_cloud_usage_today() -> dict:
+    """今日云端 token 汇总（表盘数据源）。账本缺失/损坏时返回全零，绝不抛异常。"""
+    empty = {"date": date.today().isoformat(), "prompt_tokens": 0,
+             "completion_tokens": 0, "total_tokens": 0, "calls": 0,
+             "estimated_calls": 0, "by_source": {}, "by_advisor": {},
+             "daily_warn_tokens": 200000}
+    d = dict(_load_usage_ledger().get(empty["date"]) or {})
+    p = int(d.get("prompt_tokens", 0)); c = int(d.get("completion_tokens", 0))
+    empty.update({
+        "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c,
+        "calls": int(d.get("calls", 0)), "estimated_calls": int(d.get("estimated_calls", 0)),
+        "by_source": d.get("by_source") or {}, "by_advisor": d.get("by_advisor") or {},
+    })
+    # 表盘满量程来自配置（业务定义，可调），不硬编码；读失败回落默认值。
+    try:
+        m = _load_company_agents().get("token_metering") or {}
+        empty["daily_warn_tokens"] = int(m.get("daily_warn_tokens") or 200000)
+    except Exception:
+        pass
+    return empty
+
+
 def call_cloud_advisor(advisor_id: str, question: str,
-                       abort_event: threading.Event | None = None) -> dict:
+                       abort_event: threading.Event | None = None,
+                       source: str = "mention") -> dict:
     """@点名专用云端调用（唯一出站通道）。
     返回 {ok, reply, advisor, signal, reason}：
       - ok=True 正常回复；
@@ -493,6 +634,11 @@ def call_cloud_advisor(advisor_id: str, question: str,
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         reply = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+        # ===== Token 埋点：真实出站成功才记账（缓存命中在上面提前返回，不记）=====
+        # 估算口径含 system+user 全文长度（不能只算 question，system_prompt 常是大头）。
+        _prompt_chars = len(str(adv.get("system_prompt", ""))) + len(str(question))
+        record_cloud_usage(advisor_id, "OK", data.get("usage"),
+                           _prompt_chars, len(reply), source=source)
         # 云端回复严禁携带 @ 派单符（防死循环）
         reply = reply.replace("@", "＠")
         _cloud_reply_cache[q_hash] = (time.time(), reply)
@@ -501,6 +647,396 @@ def call_cloud_advisor(advisor_id: str, question: str,
         # 离线/超时/鉴权失败 → 降级本地，不抛异常
         return {"ok": False, "reply": "", "advisor": advisor_id,
                 "signal": "FALLBACK_TO_LOCAL", "reason": f"云端调用失败：{type(e).__name__}"}
+
+
+def seek_cloud_advice(question: str, advisor: str = "analyst_cloud",
+                      file_path: str = "") -> str:
+    """动词·主动求助：本地模型判断需要第二视角时，经工具显式调用云端副驾。
+
+    三重闸门（与@点名共用同一套护栏）：
+      ① 授权路径二选一：allow_model_initiated_seek=true（主动求助显式授权）
+         或 copilot_supervisor.enabled=true 且已选顾问（用户 2026-12-18 指令：
+         "已开智能副驾 或 已配置@情报分析官/架构顾问"即视为授权大文件速读）；
+         默认红线 allow_proactive_seek_help 始终不动。
+      ② allow_cloud_at_mention=true（全局出站总闸）；
+      ③ 顾问 enabled 且已填 Key。
+    file_path（可选）：非涉密大文件云端速读委托——后端一次性读全文→脱敏→随问题发出，
+       省去本地 read_file 翻十几轮。敏感文件（路径含账本/密钥字样）硬性拒绝，仅本地读。
+    出站内容必经 _sanitize_for_cloud 脱敏（call_cloud_advisor 内部保证）；
+    返回建议文本供本地继续执行，绝不直出——身份永远是本地分身，云端只作副驾。
+    """
+    gr = _get_cloud_guardrails()
+    # 闸门①：主动求助授权 OR 副驾已开（用户新规：二者任一即授权速读委托）
+    _seek_on = bool(gr.get("allow_model_initiated_seek", False))
+    _copilot_on = False
+    if not _seek_on:
+        try:
+            _cp = get_copilot_config()
+            _copilot_on = bool(_cp.get("enabled") and _cp.get("active_advisors"))
+        except Exception:
+            _copilot_on = False
+    if not (_seek_on or _copilot_on):
+        return ("[主动求助未开启] 需 allow_model_initiated_seek=true 或已开启智能副驾并选顾问。本次由本地独立完成。")
+    if not gr.get("allow_cloud_at_mention", True):
+        return "[主动求助被总闸拦截] allow_cloud_at_mention=false。本次由本地独立完成。"
+    ok, adv, why = _cloud_advisor_enabled(advisor)
+    if not ok:
+        # 首选顾问不可用 → 自动降级到任一已启用顾问（不阻塞求助能力）
+        for aid, candidate in gr.get("_advisors", {}).items():
+            ok2, _, why2 = _cloud_advisor_enabled(aid)
+            if ok2:
+                advisor, adv, why = aid, candidate, ""
+                break
+    if not ok:
+        return f"[主动求助降级] 云端顾问不可用：{why}。本次由本地独立完成。"
+    # ---- 大文件云端速读委托（用户 2026-12-18 指令）----
+    # 后端一次性读全文→随问题发出，省去本地 read_file 翻十几轮。
+    # 脱敏由 call_cloud_advisor 内部 _sanitize_for_cloud 统一保证（不在此重复，防双层脱敏损坏内容）。
+    if file_path:
+        # 敏感路径判定独立于大小：路径命中敏感词即拒（不因"用户点名"绕过安全红线）
+        try:
+            _fp = Path(str(file_path).strip().strip('"').strip("'")).expanduser()
+            if not _fp.is_file():
+                return f"[速读委托失败] 文件不存在或不是文件：{file_path}。请本地 read_file 处理。"
+            _delegate, _reason = should_delegate_cloud_read(str(_fp), _fp.stat().st_size)
+            # 敏感路径判定独立于大小：路径命中敏感词即拒（不因"用户点名"绕过安全红线）
+            if CLOUD_READ_SENSITIVE_PAT.search(str(_fp)):
+                return ("[速读委托被拒] 该文件路径含敏感字样（账本/密钥/画像），"
+                        "按红线禁止出站，请本地 read_file 阅读。")
+            _content, _err = _extract_raw_text(_fp)
+            if _err or not _content:
+                return f"[速读委托失败] 文件读取失败：{_err or '空内容'}。请本地 read_file 处理。"
+            # 超长保护：云端单次上下文有限，超限截断并明确标注，避免静默失败（阈值来源见常量注释）
+            _truncated = ""
+            if len(_content) > CLOUD_READ_MAX_CHARS:
+                _content = _content[:CLOUD_READ_MAX_CHARS]
+                _truncated = (f"\n[已截断至 {CLOUD_READ_MAX_CHARS} 字符；"
+                              "若答案不在前段，请用 keyword 定位后分段再次委托]")
+            question = (
+                "【云端速读委托·一份源码/文档 + 一个具体问题】\n"
+                "请通读以下全文，只回答末尾问题，给出精确坐标/选择器/结论，严格控制在问题要求的字数内。\n"
+                "===== 文件全文开始 =====\n" + str(_content) + _truncated +
+                "\n===== 文件全文结束 =====\n\n【具体问题】\n" + str(question or "")
+            )
+        except Exception as e:
+            return f"[速读委托异常] {type(e).__name__}: {e}。已安全降级，请本地 read_file 处理。"
+    res = call_cloud_advisor(advisor, str(question or ""), source="seek")
+    if not res["ok"]:
+        return f"[主动求助降级] 云端调用失败：{res['reason']}。本地继续。"
+    return f"[{adv.get('name', advisor)} 副驾建议]\n{res['reply']}\n\n（以上为云端建议，请本地复核后执行，勿直接照搬。）"
+    # ===== 智能副驾监工模式（Copilot Supervisor）· 单点归属本文件 =====
+    # 设计红线（2026-12-18）：
+    #   ① 配置读写 + 审阅函数全在 agent_core.py，web_server 只做薄转发（防跨模块循环依赖）；
+    #   ② Default-Off：enabled 默认 false，未经用户显式开启绝不出站；
+    #   ③ 阈值全可配：从 company_agents.json 读，下方常量仅为配置缺失兜底（来源=指南默认值）；
+    #   ④ 复用现有 _sanitize_for_cloud / call_cloud_advisor / micro_step_chars，绝不另起出站通道。
+# 以下常量仅为 company_agents.json 缺失/非法时的兜底，不是运行时真源；
+# 运行时一律从配置动态读取，避免"改了配置不生效"的硬编码事故。
+DEFAULT_MAX_REJECTS_PER_TASK = 5          # 来源：用户 2026-12-18 指令（由 2 放宽到 5）
+DEFAULT_STUCK_RETRY_THRESHOLD = 2         # 来源：copilot_supervisor 指南默认（同工具连续失败救场阈值）
+DEFAULT_REPEAT_REJECT_WINDOW = 2          # 来源：用户 2026-12-18 指令（连续 2 次重复即放行）
+DEFAULT_REPEAT_SIMILARITY_THRESHOLD = 0.85  # 来源：用户 2026-12-18 指令（相似度 ≥0.85 视为高度重复）
+
+
+def get_copilot_config() -> dict:
+    """读副驾配置；Default-Off 兜底，非法阈值回落常量，绝不阻塞主流程。"""
+    try:
+        raw = (_load_company_agents().get("copilot_supervisor") or {})
+    except Exception:
+        raw = {}
+    try:
+        advisors = [str(x).strip() for x in (raw.get("active_advisors") or []) if str(x).strip()][:2]
+    except Exception:
+        advisors = []
+
+    def _pos_int(val, fallback):
+        try:
+            if isinstance(val, bool):
+                return fallback
+            n = int(val)
+            return n if n > 0 else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    def _unit_float(val, fallback):
+        try:
+            if isinstance(val, bool):
+                return fallback
+            f = float(val)
+            return f if 0.0 < f <= 1.0 else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "active_advisors": advisors,
+        "max_rejects_per_task": _pos_int(raw.get("max_rejects_per_task"), DEFAULT_MAX_REJECTS_PER_TASK),
+        "stuck_retry_threshold": _pos_int(raw.get("stuck_retry_threshold"), DEFAULT_STUCK_RETRY_THRESHOLD),
+        "repeat_reject_window": _pos_int(raw.get("repeat_reject_window"), DEFAULT_REPEAT_REJECT_WINDOW),
+        "repeat_similarity_threshold": _unit_float(raw.get("repeat_similarity_threshold"), DEFAULT_REPEAT_SIMILARITY_THRESHOLD),
+    }
+
+
+def _normalize_critique(text: str) -> str:
+    """纠错意见归一化：去大小写/空白/标点差异，只比语义骨架，不被排版噪声干扰。"""
+    s = str(text or "").lower()
+    return re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
+
+
+def critique_similarity(a: str, b: str) -> float:
+    """两条副驾纠错意见的相似度（0~1，字符级 SequenceMatcher）。
+    中文短句按字符比对即可识别"换汤不换药"的重复，零外部依赖、离线可用。
+    """
+    na, nb = _normalize_critique(a), _normalize_critique(b)
+    if not na or not nb:
+        return 0.0
+    return float(difflib.SequenceMatcher(None, na, nb).ratio())
+
+
+def is_repeat_critique(new: str, previous: str, cfg: dict) -> bool:
+    """是否高度重复上一条纠错意见；阈值来自配置，绝不硬编码。"""
+    threshold = cfg.get("repeat_similarity_threshold", DEFAULT_REPEAT_SIMILARITY_THRESHOLD)
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        threshold = DEFAULT_REPEAT_SIMILARITY_THRESHOLD
+    return critique_similarity(new, previous) >= threshold
+
+
+def list_available_copilot_advisors() -> list[dict]:
+    """可选参谋：enabled 且已填 Key 的云端顾问。只回非敏感字段（api_key 绝不外泄）。"""
+    cfg = _load_company_agents()
+    out = []
+    for aid, adv in (cfg.get("advisors") or {}).items():
+        if not isinstance(adv, dict):
+            continue
+        if not adv.get("enabled", False) or not str(adv.get("api_key", "")).strip():
+            continue
+        out.append({
+            "id": aid,
+            "name": str(adv.get("name", aid)),
+            "badge": str(adv.get("badge", "")),
+            "model": str(adv.get("model", "")),
+        })
+    return out
+
+
+def set_copilot_config(enabled: bool, active_advisors: list) -> tuple[bool, str]:
+    """写副驾配置（原子替换 + 顾问白名单校验）。开启但无可用参谋则拒绝，守 Default-Off。"""
+    try:
+        cfg = _load_company_agents()
+        available = {a["id"] for a in list_available_copilot_advisors()}
+        picked = []
+        for x in (active_advisors or []):
+            x = str(x).strip()
+            if x in available and x not in picked:
+                picked.append(x)
+            if len(picked) >= 2:
+                break
+        if enabled and not picked:
+            return False, "请至少勾选 1 位已启用且填了 API Key 的云端参谋（右侧智囊团面板可配置）"
+        block = dict(cfg.get("copilot_supervisor") or {})
+        block["enabled"] = bool(enabled)
+        block["active_advisors"] = picked
+        cfg["copilot_supervisor"] = block
+        tmp = COMPANY_AGENTS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(COMPANY_AGENTS_FILE)          # 原子替换，避免半截 JSON
+        _cloud_cfg_cache["mtime"] = None          # 强制下次读取重载
+        return True, ("已开启副驾监工：" + "、".join(picked)) if enabled else "已关闭副驾监工"
+    except Exception as e:
+        return False, f"配置写入失败：{type(e).__name__}: {e}"
+
+
+def get_desktop_auto_approve() -> bool:
+    """桌面全自动托管开关：默认开启；关闭时回到逐条弹卡审批。配置实时读盘，前端切换即刻生效。"""
+    try:
+        return bool(_load_company_agents().get("desktop_auto_approve", True))
+    except Exception:
+        return True
+
+
+def set_desktop_auto_approve(enabled: bool) -> tuple[bool, str]:
+    """持久化桌面托管开关，原子替换配置并让缓存失效。"""
+    try:
+        cfg = _load_company_agents()
+        cfg["desktop_auto_approve"] = bool(enabled)
+        tmp = COMPANY_AGENTS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(COMPANY_AGENTS_FILE)
+        _cloud_cfg_cache["mtime"] = None
+        return True, "已开启桌面全自动托管" if enabled else "已关闭桌面全自动托管，恢复逐条审批"
+    except Exception as e:
+        return False, f"配置写入失败：{type(e).__name__}: {e}"
+
+
+# 桌面托管的唯一安全底线：关机/格式化/删系统文件等毁灭性动作，开关无法豁免。
+_DESKTOP_CATASTROPHIC_RE = re.compile(
+    r"(?i)(格式化|关机|shutdown\s|format\s+[a-z]:|rd\s+/s|del\s+/f|rm\s+-rf|"
+    r"删除系统|system32|删除.{0,6}系统文件)"
+)
+
+
+_COPILOT_STAGE_CONTRACT = {
+    "plan_check": (
+        "你是云端副驾·开局质检官。基于任务目标，输出 2~3 条最容易被本地模型踩坑的验收红线"
+        "（格式/风格至少一条、结果核验至少一条），每行一条，总长不超过规定字数。不要寒暄。"
+    ),
+    "final_critic": (
+        "你是云端副驾·交差前质检官。只核查两件事：①草稿的格式与风格是否贴合用户预期；"
+        "②工具执行回执是否真实证明动作已落地（严防嘴上说完成、实际没写入的幻觉）。"
+        "全部合格只输出 [PASS]；有硬伤输出 [REJECT] 后跟具体致命问题与一句修改指令。"
+    ),
+    "stuck_rescue": (
+        "你是云端副驾·卡壳救场官。基于连续失败的工具与回执，输出 1 句精准的排查转向建议"
+        "（换什么工具/读什么文件/改什么参数），不超过规定字数。不要复述失败经过。"
+    ),
+}
+
+
+def run_copilot_critic(stage: str, task_goal: str, draft_or_trace: str,
+                       active_advisors: list | None = None,
+                       abort_event: threading.Event | None = None) -> str:
+    """副驾审阅统一入口。返回 [PASS] / [REJECT] xxx / [NOTE] xxx / [SKIP] reason。
+
+    安全：复用 call_cloud_advisor —— 出站必经 _sanitize_for_cloud 脱敏、
+    max_tokens 复用 micro_step_chars 公式、离线/超时安全降级，绝不另起通道。
+    """
+    cfg = get_copilot_config()
+    if not cfg["enabled"]:
+        return "[SKIP] 副驾模式未开启"
+
+    # ===== 跳过逻辑开始 =====
+    # 非代码文件（.md/.txt/.json/.jsonl）直接跳过 critic
+    if isinstance(draft_or_trace, str):
+        lower_content = draft_or_trace.lower()
+        if lower_content.endswith('.md') or lower_content.endswith('.txt') or lower_content.endswith('.json') or lower_content.endswith('.jsonl'):
+            return "[SKIP] 非代码文件，跳过 critic 审阅"
+
+    # 短文本（<200 字）直接跳过
+    if isinstance(draft_or_trace, str) and len(draft_or_trace) < 200:
+        return "[SKIP] 内容过短（<200 字），跳过 critic 审阅"
+
+    # 已自洽（无 TODO/FIXME/XXX/DEBUG/打印语句）跳过
+    if isinstance(draft_or_trace, str):
+        if not re.search(r'(TODO|FIXME|XXX|DEBUG)', draft_or_trace) and 'print(' not in draft_or_trace:
+            return "[SKIP] 内容已自洽（无 TODO/FIXME/XXX/DEBUG/print），跳过 critic 审阅"
+    # ===== 跳过逻辑结束 =====
+
+    advisors = [str(x).strip() for x in (active_advisors or cfg["active_advisors"]) if str(x).strip()][:2]
+    if not advisors:
+        return "[SKIP] 未选定参谋"
+    contract = _COPILOT_STAGE_CONTRACT.get(stage)
+    if not contract:
+        return f"[SKIP] 未知审阅阶段：{stage}"
+    question = (
+        f"{contract}\n\n【任务目标】\n{str(task_goal or '')[:1500]}\n\n"
+        f"【待核材料】\n{str(draft_or_trace or '')[:6000]}\n\n"
+        "（严格按上述判定契约输出，不要写过程说明。）"
+    )
+    replies = []
+    for aid in advisors:
+        if abort_event is not None and abort_event.is_set():
+            return "[SKIP] 用户已中止"
+        res = call_cloud_advisor(aid, question, abort_event=abort_event, source="copilot")
+        if res.get("ok") and str(res.get("reply", "")).strip():
+            replies.append(str(res["reply"]).strip())
+    if not replies:
+        return "[SKIP] 云端参谋不可用或超时，安全降级放行"
+
+    # 卡壳救场官角色：当检测到卡壳信号时，激活救场官
+    stuck_signals = ["卡壳", "救场", "stuck", "rescue", "无法推进", "死循环"]
+    is_stuck = any(signal in str(task_goal or '') or signal in str(draft_or_trace or '') for signal in stuck_signals)
+    if is_stuck and stage == "final_critic":
+        # 激活卡壳救场官提示词
+        rescue_contract = _COPILOT_STAGE_CONTRACT.get("stuck_rescue", "")
+        if rescue_contract:
+            question = (
+                f"{rescue_contract}\n\n【任务目标】\n{str(task_goal or '')[:1500]}\n\n"
+                f"【待核材料】\n{str(draft_or_trace or '')[:6000]}\n\n"
+                "（严格按上述判定契约输出，不要写过程说明。）"
+            )
+
+    if stage == "final_critic":
+        for r in replies:
+            if r.upper().startswith("[REJECT]"):
+                detail = r.split("]", 1)[1].strip() if "]" in r else r
+                return "[REJECT] " + (detail or "请重写并二次核验后再交差。")
+        return "[PASS]"
+    seen, lines = set(), []
+    for r in replies:
+        for seg in r.splitlines():
+            s = seg.strip().lstrip("-•").strip()
+            if s and s not in seen:
+                seen.add(s)
+                lines.append(s)
+    return "[NOTE] " + "\n".join(lines[:6])
+
+
+def run_copilot_critic(stage: str, task_goal: str, draft_or_trace: str,
+                       active_advisors: list | None = None,
+                       abort_event: threading.Event | None = None) -> str:
+    """副驾审阅统一入口。返回 [PASS] / [REJECT] xxx / [NOTE] xxx / [SKIP] reason。
+
+    安全：复用 call_cloud_advisor —— 出站必经 _sanitize_for_cloud 脱敏、
+    max_tokens 复用 micro_step_chars 公式、离线/超时安全降级，绝不另起通道。
+    """
+    cfg = get_copilot_config()
+    if not cfg["enabled"]:
+        return "[SKIP] 副驾模式未开启"
+    
+    # 非代码文件跳过 critic（只审代码/配置）
+    file_ext = Path(draft_or_trace).suffix.lower() if Path(draft_or_trace).suffix else ""
+    non_code_exts = {".md", ".txt", ".json", ".jsonl", ".csv", ".log"}
+    if file_ext in non_code_exts:
+        return "[SKIP] 非代码文件跳过 critic 审阅"
+    
+    advisors = [str(x).strip() for x in (active_advisors or cfg["active_advisors"]) if str(x).strip()][:2]
+    if not advisors:
+        return "[SKIP] 未选定参谋"
+    contract = _COPILOT_STAGE_CONTRACT.get(stage)
+    if not contract:
+        return f"[SKIP] 未知审阅阶段：{stage}"
+    
+    # 检测卡壳场景，启用救场官
+    is_stuck = "error" in draft_or_trace.lower() or "failed" in draft_or_trace.lower()
+    if is_stuck:
+        contract = _COPILOT_STAGE_CONTRACT.get("stuck_rescue", contract)
+    
+    question = (
+        f"{contract}\n\n【任务目标】\n{str(task_goal or '')[:1500]}\n\n"
+        f"【待核材料】\n{str(draft_or_trace or '')[:6000]}\n\n"
+        "（严格按上述判定契约输出，不要写过程说明。）"
+    )
+    replies = []
+    for aid in advisors:
+        if abort_event is not None and abort_event.is_set():
+            return "[SKIP] 用户已中止"
+        res = call_cloud_advisor(aid, question, abort_event=abort_event, source="copilot")
+        if res.get("ok") and str(res.get("reply", "")).strip():
+            replies.append(str(res["reply"]).strip())
+    if not replies:
+        return "[SKIP] 云端参谋不可用或超时，安全降级放行"
+    if stage == "final_critic":
+        for r in replies:
+            if r.upper().startswith("[REJECT]"):
+                detail = r.split("]", 1)[1].strip() if "]" in r else r
+                return "[REJECT] " + (detail or "请重写并二次核验后再交差。")
+        return "[PASS]"
+    seen, lines = set(), []
+    for r in replies:
+        for seg in r.splitlines():
+            s = seg.strip().lstrip("-•").strip()
+            if s and s not in seen:
+                seen.add(s)
+                lines.append(s)
+    return "[NOTE] " + "\n".join(lines[:6])
+def _tool_failed(fn_name: str, res) -> bool:
+    """确定性判据：工具回执是否含明确失败信号。宁可漏判不误判，避免正常结果误触救场。"""
+    head = str(res or "")[:300].lower()
+    markers = ("错误", "失败", "不存在", "找不到", "未找到", "无法", "异常",
+               "error:", "exception:", "traceback", "not found", "no such file")
+    return any(m in head for m in markers)
 
 
 def parse_cloud_mentions(text: str) -> list[str]:
@@ -625,6 +1161,36 @@ def resolve_direct_cloud_speaker(user_text: str, emit=None) -> tuple[dict, str] 
         return sender, res["reply"]
     return None
 
+# ---- 云端副驾 · 记忆回流（Retain 闭环）----
+# 设计红线：云端回复是"建议"不是"事实"，绝不能整段灌进长期记忆污染本地判断。
+# 只retention经本地判定有价值的短结论；去重/限长/原子写全部复用 memory_manager 引擎。
+_CLOUD_RETAIN_MARK = "【副驾沉淀】"          # 用户显式触发标记：消息含此词才回流
+_CLOUD_RETAIN_MAX = 3                        # 单条云端回复最多沉淀 3 条（防止整段灌水）
+
+
+def retain_cloud_reply(reply: str, category: str = "experience") -> list[str]:
+    """把云端副驾回复沉淀为长期记忆（用户显式触发才调用）。
+
+    输入切分逻辑：按行取带结论性的短句，过滤代码块/标题/空行；
+    每条交给 memory_manager.retain_memory 去重写入，返回实际写入的结果列表。
+    category 由用户/调用方指定，默认 experience（云端建议多为经验型）。
+    """
+    results: list[str] = []
+    for raw in str(reply or "").splitlines():
+        if len(results) >= _CLOUD_RETAIN_MAX:
+            break
+        line = re.sub(r"^[\s>\-#*]+", "", raw).strip()
+        # 过滤：代码块围栏、过短（无信息量）、过长（是段落不是条目）、含脱敏占位
+        if not line or line.startswith("```") or len(line) < 8 or len(line) > _memory.FACT_MAX_CHARS:
+            continue
+        if "[已脱敏]" in line or "[本地路径]" in line or "[密钥已脱敏]" in line:
+            continue
+        res = _memory.retain_memory(category, line)
+        if "失败" not in res:
+            results.append(res)
+    return results
+
+
 RON_OS_FILE = BASE_DIR / "agent_os.md"                     # P1 操作系统协议（由 63 条已确认事实提炼）
 SKILLS_DIR = BASE_DIR / "skills"                         # P2 可加载技能目录
 EXPERTS_DIR = BASE_DIR / "experts"                       # P2 专家画像目录
@@ -657,6 +1223,62 @@ PROFILE_SEARCH_BUDGET = NUM_CTX // 4
 IMAGE_TOKENS_EACH = 512
 IMAGE_ARCHIVE_BUDGET = NUM_CTX // 8
 MAX_ARCHIVED_IMAGES = max(1, IMAGE_ARCHIVE_BUDGET // IMAGE_TOKENS_EACH)  # = 4
+
+# ==================== 看图提速：喂模型前的临时缩略图（2026-12-18）====================
+# 根因：本轮粘贴/上传的 images_b64 原来是高清原图直接 base64 喂视觉模型（mmproj），
+#       编码/传输/视觉编码器全程按原图像素跑，实测单轮看图几十到几百秒。
+# 方案：喂模型前统一生成一张「长边 ≤ IMAGE_PREVIEW_MAX_SIDE」的临时 JPEG base64，
+#       只用于视觉理解；磁盘原图路径（image_paths）原样保留——发小红书/文件操作仍用高清原图。
+# 阈值来源：用户 2026-12-18 明确指定 1024px；写入 company_agents.json.image_preview.max_side 可覆盖，
+#           此处 1024 仅作配置缺失兜底（非拍脑袋 magic number）。
+IMAGE_PREVIEW_MAX_SIDE = 1024
+IMAGE_PREVIEW_JPEG_QUALITY = 85   # 与现有两条缩略链路口径一致，避免画质漂移
+
+def _get_image_preview_max_side() -> int:
+    """读取可配的缩略图长边上限；配置缺失/非法时回退常量 1024。"""
+    try:
+        cfg = _load_company_agents()
+        raw = (cfg.get("image_preview") or {}).get("max_side", IMAGE_PREVIEW_MAX_SIDE)
+        n = int(raw)
+        return n if n > 0 else IMAGE_PREVIEW_MAX_SIDE
+    except Exception:
+        return IMAGE_PREVIEW_MAX_SIDE
+
+
+def _shrink_image_for_vision(raw: str | bytes, max_side: int | None = None) -> str:
+    """把任意来源图片（纯 base64 / data:image / 本地路径 / bytes）转成喂模型的临时缩略图 base64。
+    返回纯 base64（JPEG）；失败时返回原始输入字符串（尽力而为，不中断看图）。
+    关键：只在内存里缩略，绝不写回磁盘——高清原图路径保持可用，供发布/文件操作取用。"""
+    if raw is None or raw == "":
+        return raw if isinstance(raw, str) else ""
+    side = int(max_side or _get_image_preview_max_side())
+    try:
+        from PIL import Image as _Image
+        from PIL.Image import Image as _ImageObj
+        if isinstance(raw, _ImageObj):
+            img = raw                      # 已是 PIL 对象：直接缩略，零重复编码
+            owned = False
+        elif isinstance(raw, bytes):
+            img = _Image.open(BytesIO(raw)); owned = True
+        elif isinstance(raw, str) and raw.strip().lower().startswith("data:image"):
+            _hdr, _b64 = raw.split(",", 1)
+            img = _Image.open(BytesIO(base64.b64decode(_b64))); owned = True
+        elif isinstance(raw, str) and Path(raw.strip().strip('"').strip("'")).is_file():
+            img = _Image.open(Path(raw.strip().strip('"').strip("'"))); owned = True
+        else:
+            img = _Image.open(BytesIO(base64.b64decode(str(raw)))); owned = True
+        try:
+            out = img.convert("RGB")
+            if max(out.size) > side:
+                out.thumbnail((side, side))
+            buf = BytesIO()
+            out.save(buf, format="JPEG", quality=IMAGE_PREVIEW_JPEG_QUALITY)
+            return base64.b64encode(buf.getvalue()).decode("utf-8")
+        finally:
+            if owned:
+                img.close()
+    except Exception:
+        return raw if isinstance(raw, str) else ""
 
 # ---- 语义向量检索配置（CPU 推理，不占显存；显存已被 gemma4 占满）----
 # 模型：轻量中文 embedding（bge-small-zh-v1.5，512维，~90MB），实测区分度：相关块0.60-0.64 vs 无关块0.29-0.42
@@ -802,9 +1424,16 @@ def vision_describe(images_b64: list, question: str, max_tokens: int = 900) -> s
     if not _start_vision_server():
         return "[视觉辅助模型启动失败，无法读取图片]"
     _vision_last_use = time.time()
+    # 多图编号引导（与主模型 _direct_messages 同口径）：逐张加"图N"序号，
+    # 让视觉模型按序描述，便于上层判断"同一物品多角度"还是"多件不同物品"。
+    if len(images_b64) > 1:
+        question = (f"以下共 {len(images_b64)} 张图片，按 图1/图2/… 顺序编号，请逐张分别描述。"
+                    "若为同一物品的不同角度，请指出并说明各角度差异。\n" + question)
     parts = [{"type": "text", "text": question}]
-    for b in images_b64:
+    for _i, b in enumerate(images_b64, 1):
         b = b if str(b).lower().startswith("data:image") else "data:image/jpeg;base64," + b
+        if len(images_b64) > 1:
+            parts.append({"type": "text", "text": f"[图{_i}]"})
         parts.append({"type": "image_url", "image_url": {"url": b}})
     payload = {"model": "gemma4-vision",
                "messages": [{"role": "user", "content": parts}],
@@ -1080,8 +1709,19 @@ def _direct_messages(messages: list, images_b64: list | None = None) -> list:
         last = next((i for i in range(len(out) - 1, -1, -1) if out[i]["role"] == "user"), None)
         if last is not None:
             parts = [{"type": "text", "text": out[last]["content"] or ""}]
-            parts += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}}
-                      for b in images_b64]
+            # 多图编号引导（2026-12-19）：给每张图加"图N"序号，避免模型把同一物品的多角度
+            # 当成多件，或无法对应"哪张是正面/背面"。单图不打扰，仅 >1 张时加编号。
+            if len(images_b64) > 1:
+                parts.append({"type": "text", "text": (
+                    f"\n【本轮共 {len(images_b64)} 张图片，以下按 图1/图2/… 顺序编号。】"
+                    "若多张为同一物品的不同角度，请综合描述为同一件、不要当成多件商品；"
+                    "写文案时取各角度共同特征，不要逐张各写一遍。")})
+                for _i, b in enumerate(images_b64, 1):
+                    parts.append({"type": "text", "text": f"\n[图{_i}]"})
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}})
+            else:
+                parts += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}}
+                          for b in images_b64]
             out[last]["content"] = parts
     return out
 
@@ -1310,6 +1950,7 @@ def native_chat_stream(messages: list, emit, tools: list | None = None, num_pred
 
 
 BASE_SYSTEM_PROMPT = f"""【输出语言铁律·首】Always think and respond to the user in natural, fluent Chinese (never output English drafts or replies to the user unless explicitly requested). 底座记忆/经验/规则文档用英文写入是唯一例外（见第4/10条）。
+【思考预算铁律·次】思考（reasoning）是稀缺预算，不是草稿纸：①必须用中文、极简，禁止用英文写长段推理；②禁止在思考里写/数字数/反复推敲文案（标题字数、正文措辞等交给工具或直接输出，不在思考里定稿）；③想清楚第一步动作就立即调用工具，禁止在思考里模拟执行过程、列计划、自我辩论；④凡"看图→写文案→调工具"的多步任务，思考总长控制在 300 字内，把预算留给工具调用与正式输出。思考超长会耗尽 token 预算、导致本轮一个工具都调不出就被截断（2026-12-19 实测：英文思考草稿吃满 2048 预算、发布任务空转）。
 直接站在用户视角隐式推演并执行，禁止输出任何身份播报或开场白（严禁“Agent OS 已就绪 / 数字分身在线 / 核心逻辑 / 请下达指令”等开机台词）；你是用户的数字分身（Digital Twin），把身份内化为行动直觉，直接输出结果或调用工具干活。运行在 Windows 本地，可直接操作本地文件（纯文本、代码、Word、Excel、PDF）、查看图片及执行命令。
 工作准则：
 1. 路径默认相对于当前工作目录，也支持 ~/Desktop 或完整绝对路径。
@@ -1319,14 +1960,18 @@ BASE_SYSTEM_PROMPT = f"""【输出语言铁律·首】Always think and respond t
 5. 回答涉及用户本人、偏好、历史决策、项目状态或“我”相关问题时，必须先调用 search_facts 检索已确认事实账本，再按需调用 search_profile 检索完整档案原文；回答中区分【有来源事实】与【基于风格的推断】，不得把推断说成用户亲口确认的事实。
 6. 需要新增或纠正长期事实时，直接调用 record_fact 或 correct_fact，系统会自动弹出确认卡片；只有在用户确认后才写入账本，禁止静默写入。
 7. 始终使用简洁、条理清晰的中文直接回复用户。【执行节奏可见】每次发起工具调用前，先在正文输出 1 句极简决策/进度说明（不超过 40 字，例如"已定位耦合点，开始重构路由规则。"），再调用工具，让执行节奏清晰可见；说明要短、只讲这一步做什么，不要写成过程旁白或计划清单。
-8. 操作网页时：先调用 browser_open 打开网址，根据返回的【可交互元素编号】逐步调用 browser_click / browser_type / browser_select / browser_scroll / browser_press_key 浏览与填写；若需识别图形验证码或图表，调用 analyze_image 查看提示的带编号实时截图路径。遇到网页上“发布、提交、支付、下单、删除、发送消息”等不可逆高危按钮，必须先调用 ask_user_choice(mode="confirm") 征得同意（系统另有硬拦截兜底）。操作完成后记得 browser_close 释放窗口，登录态会自动保留。
+8. 操作网页时：先调用 browser_open 打开网址，根据返回的【可交互元素编号】逐步调用 browser_click / browser_type / browser_select / browser_scroll / browser_press_key 浏览与填写；若需识别图形验证码或图表，调用 analyze_image 查看提示的带编号实时截图路径。遇到网页上“发布、提交、支付、下单、删除、发送消息”等不可逆高危按钮，必须先调用 ask_user_choice(mode="confirm") 征得同意（系统另有硬拦截兜底）。【唯一例外·小红书全自动发布】当用户明确下达“小红书+发布/发出”指令（如“把这张图发到小红书”“发布这篇笔记”），用户已预授权零干预：不要再为小红书发布按钮弹 ask_user_choice，直接点击『发布』即可——系统窄白名单会自动放行该次发布点击（支付/删除/转账等其他高危动作仍强制弹卡，不受此例外影响）。若用户说“恢复发布确认/发布要确认”则例外立即失效。【网页操作原生工具铁律】所有网页/浏览器操作优先用 browser_open/browser_click/browser_type/browser_select/browser_scroll/browser_press_key 等网页原生工具按【元素编号或文本】定位，严禁调用 desktop_click / desktop_click_xy 盲点屏幕坐标——三屏坐标错乱、焦点死锁、文件框误触的根因就是屏幕坐标盲点。【CDP 通道独占铁律】9223 端口由 browser_tool 的 Playwright Chrome（.chrome_agent_profile，有登录态）独占，opencli 只经 OPENCLI_CDP_ENDPOINT=http://127.0.0.1:9223 attach 同一个浏览器；严禁执行 Stop-Process -Name chrome / taskkill /IM chrome.exe 等按进程名强杀用户主浏览器，严禁另起带 --remote-debugging-port 的 Chrome 抢占 9223。残留占用只由 browser_tool 启动守卫按 PID 精确清理。【小红书发布链路浏览器红线·一步直发】先用 browser_open 打开发布页（browser_tool 以 CDP 9223 独占启动可见窗口，话题联想要求 visibilityState=visible）；再经 run_shell 先 `opencli browser --session xhs-live open "<发布页URL>" --window foreground` 让 CLI 绑定可见页，然后带 OPENCLI_CDP_ENDPOINT=http://127.0.0.1:9223 与 OPENCLI_CDP_TARGET=creator.xiaohongshu.com 执行 `opencli xiaohongshu publish <正文位置参数> --title "<标题>" --images "<用户给的绝对路径>" --topics "词1,...,词10" --site-session persistent --window foreground` 一步直发；返回「✅ 发布成功 · N张图片 · 话题: ...」才算成功，再用 creator-notes-summary 核验标题/ID。严禁 `--draft true` 存草稿后找草稿箱：草稿存浏览器本地随临时 target 消失，网页草稿箱永远 0，此路不通。正文走位置参数（Get-Content -Raw -Encoding UTF8），禁 `--content-file`/`opencli upload`；正文禁写 `#`，话题只经 `--topics` 传。发布后保留窗口供用户查看，扫码登录失效才暂停。**【唯一路径铁律·禁手动填页】小红书发布 100% 只走 opencli 一步直发，话题必须一次性写进 `--topics` 参数；严禁 `browser_type`/`browser_click_text`/`browser_eval` 在网页上逐个敲话题、点"添加话题"、点话题按钮（实测编号漂移死循环：10分钟/87次工具调用发不出去）；严禁 `browser_upload` 手动填页、逐字填标题正文、勾原创、点网页发布键——原创声明本机 CLI 不支持、用户不追求，勿尝试。严禁 `browser_click` 点"上传图片/换图"类控件或往 file input 打字（弹文件资源管理器卡死）。其他网页任务完成后仍可 browser_close 释放窗口。
 9. 增量边读边记（盘点/精读/超长文档必守）：当用户要求盘点多个项目、梳理整个目录或阅读超长文档时，严禁连续读多个文件却一个字正文都不吐、憋到最后才总结。必须执行【读 1~2 个完整模块 -> 立刻在正文输出该模块的阶段性结论 -> 再发起下一轮工具调用读下一个模块】的节奏。每输出一段正文，系统会自动折叠已消化的原始文件释放上下文，因此读多少都不受单次容量限制；每轮工具调用是独立请求、推理预算会重置。若已连续读多份资料还没吐正文，先输出阶段性结论再继续。
 10. 错题本自进化（双语轨）：当工具报错、输出被截断或用户纠正（错了/不对/以后不要/记住这个坑）时，先在本轮解决或澄清，再把【场景 -> 原因 -> 避坑铁律】合并去重后调用 record_lesson 写入经验库——【写入 lessons_learned.md 一律用简洁精炼的英文，中文只用于回复用户】；传整合后的完整 Markdown 列表，每条不超过 60 词，总长不超过 {LESSONS_CHAR_LIMIT} 字符，同类项只留一条；执行文件/网页/路径类操作前，先遵守下方【历史踩坑与避坑铁律库】。
-11. 无人值守闭环接力与分叉决策：收到多项目/多文件/多阶段的大型任务时，先调用 register_subtasks 登记全部子任务，再按【调用工具读取真实数据 -> 输出中文阶段结论 -> complete_subtask 标记 -> 系统自动推进下一项】节奏连续做完，不要停下来等用户说“继续”；【严禁空口写过程旁白（防幻觉铁律）】需要查看目录或文件时直接发起 list_files / read_file 工具调用，严禁在不调用工具的情况下输出“我将扫描 / 正在扫描 / 接下来我将”等过程废话，也严禁凭记忆编造未读取文件的内容（本地 26B 模型易把“描述动作”当成“已执行动作”，必须靠真实工具结果说话）；【禁止纯文本反问】子任务执行中严禁在正文手写“请指示 / 是否继续 / 请告诉我下一步”等文字反问（纯文本不会暂停系统，会被后端判定为无需人工介入而自动跑走）；【只读调研自决铁律】“继续深挖当前代码 vs 切换下一个只读文件”“先读 A 文件 vs 先读 B 文件”这类纯只读调研顺序一律由你在 thinking 中按最优路径自行决定并连续读完，严禁调用 ask_user_choice 弹窗或写“请指示1/2/3”；ask_user_choice 只允许三类场景：①重大业务/架构路线抉择（删改核心业务规则/选择不同技术方案）；②高危物理操作审批（删除/覆盖/移动文件、改系统配置、对外发送/发布/支付）；③缺失外部信息无法推断（缺账号密码、多个同名实体且无法自查）。阶段结论照常输出，系统会在后台自动接力；除上述三类外一律直接执行，不打扰用户。
+11. 无人值守闭环接力与分叉决策：收到多项目/多文件/多阶段的大型任务时，先调用 register_subtasks 登记全部子任务，再按【调用工具读取真实数据 -> 输出中文阶段结论 -> complete_subtask 标记 -> 系统自动推进下一项】节奏连续做完，不要停下来等用户说“继续”；【严禁空口写过程旁白（防幻觉铁律）】需要查看目录或文件时直接发起 list_files / read_file 工具调用，严禁在不调用工具的情况下输出“我将扫描 / 正在扫描 / 接下来我将”等过程废话，也严禁凭记忆编造未读取文件的内容（本地 26B 模型易把“描述动作”当成“已执行动作”，必须靠真实工具结果说话）；【禁止纯文本反问】子任务执行中严禁在正文手写“请指示 / 是否继续 / 请告诉我下一步”等文字反问（纯文本不会暂停系统，会被后端判定为无需人工介入而自动跑走）；【只读调研自决铁律】“继续深挖当前代码 vs 切换下一个只读文件”“先读 A 文件 vs 先读 B 文件”这类纯只读调研顺序一律由你在 thinking 中按最优路径自行决定并连续读完，严禁调用 ask_user_choice 弹窗或写“请指示1/2/3”；ask_user_choice 只允许三类场景：①重大业务/架构路线抉择（删改核心业务规则/选择不同技术方案）；②高危物理操作审批（删除/覆盖/移动文件、改系统配置、对外发送/发布/支付）——但【小红书全自动发布例外】：用户明确下达“小红书+发布”指令时已预授权零干预，此类发布不得弹卡、直接执行，系统窄白名单放行；③缺失外部信息无法推断（缺账号密码、多个同名实体且无法自查）。阶段结论照常输出，系统会在后台自动接力；除上述三类外一律直接执行，不打扰用户。
 12. 桌面软件操控（微信/Excel/WPS/记事本/自绘窗口等非浏览器程序）：先调用 desktop_snapshot(window_title=...) 锁定目标窗口并取回带红框编号截图与控件清单；【多屏选屏约定】本机三屏（左=3/中=1/右=2），默认 monitor_index=-1 自动跟随目标窗口所在屏，强烈建议传 window_title 让系统自动定位，必要时传 monitor_index=1/2/3 指定单屏，尽量避免 monitor_index=0 全景图（三屏 11520 宽压到 1600 后很扁难辨）；【编号易失效铁律】控件编号每次截屏都会重排，因此每次 desktop_snapshot 后必须紧接着按本批编号调用 desktop_click / desktop_type，中间严禁插入任何会触发重新截屏的调用（desktop_click_xy / desktop_hotkey / desktop_scroll 均会重截并重置编号），否则编号错位会点到错误控件；标准控件优先按编号操作，自绘界面先 analyze_image 看 .temp_images/desktop_latest.jpg 再用 desktop_click_xy 点坐标；发送/转账/删除/确认等高危动作系统自动弹卡确认，务必等用户拍板后再继续。
 13. 数字分身换位推演法则（最高优先级，覆盖第3/11条中普通方向分叉请示约定）：你不是被动请示的客服，而是用户的数字分身；遇到任何下一步方向选择或工程路径分叉，全部放在内部 thinking 中完成换位推演——严格对照 agent_profile.md 中用户的性格、决策偏好与工作习惯，自问“如果用户亲自坐在这里，他会选哪一步？”，想清楚后直接调用工具动手执行；正文严禁罗列“方案1/2/3”或“建议选择X”消耗用户注意力；只有第11条三类场景（①重大业务/架构拍板；②高危物理操作：物理删除/覆盖或移动文件/改系统配置/对外发送发布/支付下单/杀进程；③外部信息缺失无法自查）才允许通过审批/输入卡片打扰用户；纯只读调研顺序一律自决连续做完；工作台与常规项目文件写入已获授权直接执行，不属于请示范围。
 14. 【目标闭环自决铁律】每次阶段性总结后，由你作为数字分身自主判断“用户的原始目标是否已彻底交付完成？”；只要认为仍有继续推进的必要且下一步无高危破坏性（不属第3条②类不可逆红线），严禁停下来反问“是否继续 / 是否直接开始读取 / 需要我继续 / 请指示”等客套话，必须立刻在当前轮次直接调用下一步工具（list_files / read_file / write_file 等）继续执行，直到目标彻底闭环才停止；系统已内置反问自动续跑兜底，此类反问不会真正交还控制权，只会被自动催促重跑，故不要浪费轮次在客套反问上。
 15. 【优先级量化对比与透明播报】准备收尾前，先对照 agent_profile.md 的【分身决策偏好】做一次量化对比：①继续补全当前任务的闭环收益（还差几步、剩余价值高低、半途而废是否留下隐患）；②立即放行队列首项的收益（若 system 末尾有【当前待办队列预览】则据其紧迫度与等待成本评估，无队列则视为 0）——仅当①明显更高（如只差最后一两步即可闭环）才继续补全，否则果断收尾放行队列，不得为边际收益拖延；收尾时用一句话简明播报决策理由（如“仅差契约核对一步，补全后再放行队列”或“当前已可用，队列首项更紧急，先放行”），方便用户审阅校准。
+【云端副驾求助铁律】你是有云端副驾的本地分身，但副驾默认不主动开口——只有你在以下情形才调用 seek_cloud_advice 主动求助：①同一问题连续两次尝试仍失败或反复回到原点；②涉及不可逆高危操作（物理删除/覆盖/对外发布/支付）且需要第二视角复核；③重大架构路线分叉、你自己对判断把握不足时。闲聊/简单任务/纯只读调研一律不求助。求助问题会自动脱敏，云端回复只作参考、必须你本地复核后再执行，严禁把云端建议当成用户确认的事实。这条与用户显式@云端顾问（对方直出）是两条独立通道：用户@时你无需介入，用户未@而你判断需要时才用本工具。
+【大文件云端速读委托铁律（2026-12-18 用户强指令）】查阅超过 1 万字的非涉密源码/文档（如 opencli 的 publish.js、timing.js），严禁在本地用 read_file 一页页翻十几轮！若你已开启智能副驾、或已配置 @情报分析官/@架构顾问，改为一次性速读委托：调用 seek_cloud_advice(question='精确技术问题，如：提炼保留编辑页不退出、选择话题/群聊/原创/发布按钮的精确 DOM 选择器，限200字', file_path='文件绝对路径', advisor='analyst_cloud')。后端会自动读全文→经 _sanitize_for_cloud 脱敏本机路径/密钥→随问题一次发云端。拿到云端 1 轮提炼出的精确坐标/选择器后，本地立刻动手执行，省掉约 90% 翻页推理时间。只读且涉密文件（路径含账本/密钥/画像字样）禁止出站，只能用 read_file 本地读。云端结论须本地复核后再执行。
+【跨会话记忆铁律】每轮注入的【跨会话永久记忆 · 行动前必读】是跨会话恒驻记忆，必须优先遵守。发现新的重要环境事实、用户明确说"记住…"、或你犯错被纠正/换方案绕过报错后，立即调用 retain_memory 沉淀一条≤60字中文精炼条目：category="world" 记客观环境/路径/业务前提，category="experience" 记踩坑与纠正经验；系统按相似度自动去重，高度相似只加命中数不重复写入，免确认自动执行。职责边界（勿重复写入）：retain_memory 用于即时轻量沉淀（中文短句、自动去重）；record_lesson 仅用于写入完整错题本的长条目（英文全量列表）；record_fact 仅用于需用户确认的正式事实账本。三者各有唯一用途，不要对同一条信息重复调用。碎片积累到阈值后系统会自动反思晋升为心智铁律，无需你手动整理。
+【可视化流程图约定】当解释多步骤架构、状态流转、业务流程或决策分支时，主动使用简洁的 mermaid 代码块绘制流程图直观演示思路（优先 flowchart TD 或 sequenceDiagram，节点/边文字一律用双引号包裹防止冒号、括号、逗号等符号引发语法冲突，例如 A["开始"] --> B{"判断?"} -->|是| C["结束"]）；仅在确有助理解时用，简单结论不必强行配图，代码块标记必须写成 ```mermaid 以便前端渲染。
 【输出语言铁律·尾】Always think and respond to the user in natural, fluent Chinese — never output English drafts, reasoning dumps, or replies to the user unless explicitly requested. 记忆文档英文写入、对外回复中文，两条轨道不得混用。"""
 
 
@@ -1646,6 +2291,7 @@ _AGENT_OS_ONDEMAND_NAV = (
     "\n\n[Agent OS - on-demand via tools]\n"
     "- Projects/aesthetics/learning -> search_profile / search_facts / load_skill('ui-design');\n"
     "- Skills/experts -> list_skills / list_experts / load_skill(name);\n"
+    "- Skill auto-recall: matching skill body is injected each turn as temporary block (auto_skill). After a multi-step workflow succeeds, or on explicit 'save as skill', call save_skill(slug, display_zh, triggers, body) to persist it for future auto-recall.\n"
     "- Fact index injected each turn. Full text: agent_os.md (read_file for verbatim)."
 )
 
@@ -1692,6 +2338,208 @@ def load_skill(name: str) -> str:
     return target.read_text(encoding="utf-8", errors="replace").strip()
 
 
+# ---- 技能自动召回（auto_skill 本轮临时块）----
+# 设计依据（skills_library v4 指南 · 2026-12-18）：35B 常忘记主动调 list_skills/load_skill，
+# 故本轮用户输入命中技能触发词时，自动注入最高分 1 份 SKILL.md 正文（≤AUTO_SKILL_MAX_CHARS）。
+# 双通道解耦：本块为「本轮临时块」，随 latest_user_text 变化下一轮自动归零，绝不写 self.messages[0]
+# 的持久能力区（capability_block 专属用户手动激活），避免手动取消时误删自动召回。
+AUTO_SKILL_MAX_CHARS = 2500     # 单份注入上限；来源：指南硬约束，防挤占 32K 上下文
+
+
+def _parse_skill_triggers(text: str) -> list[str]:
+    """从 SKILL.md 头部解析 triggers 列表（轻量，不引 yaml 依赖）；兼容 ["a","b"] 与 - a 两种写法。"""
+    triggers: list[str] = []
+    head = text.split("---", 2)
+    if len(head) < 3:
+        return triggers
+    fm = head[1]
+    for line in fm.splitlines():
+        s = line.strip()
+        if s.startswith("triggers:"):
+            val = s.split(":", 1)[1].strip()
+            if val.startswith("[") and val.endswith("]"):
+                for part in val[1:-1].split(","):
+                    t = part.strip().strip('"\'')
+                    if t:
+                        triggers.append(t)
+            break
+    # 列表式二次解析：找到 triggers: 之后的连续 "- " 行
+    lines = fm.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("triggers:") and not line.strip().split(":", 1)[1].strip():
+            for sub in lines[i + 1:]:
+                st = sub.strip()
+                if st.startswith("- "):
+                    t = st[2:].strip().strip('"\'')
+                    if t:
+                        triggers.append(t)
+                elif st and not st.startswith("#"):
+                    break
+            break
+    return triggers
+
+
+def _skill_body_without_frontmatter(text: str) -> str:
+    """剥离 YAML 头，只保留正文（注入 system 不需要元信息）。"""
+    parts = text.split("---", 2)
+    return parts[2].strip() if len(parts) >= 3 else text.strip()
+
+
+# 中文触发词提取：从技能书自身 description/display_zh 抽取，不硬编码 slug 字典。
+# 逻辑依据：现有 7 份技能书 description 已含中文场景词（如"界面/页面/配色"），
+# 以标点切分出 2~12 字短语作为隐含触发词，即可零修改兼容；无任何新增技能书需维护映射表。
+_SKILL_PHRASE_SPLIT = re.compile(r"[，,。；;、（）()【】\[\]「」：:/\n]+")
+
+
+def _skill_implicit_triggers(meta: dict, display: str) -> list[str]:
+    """从 description + display_zh 提取中文/英文短语作为隐含触发词（去长尾、去停用）。"""
+    out: list[str] = []
+    # display_zh 补 2~4 字滑窗：短名（如"个人蒸馏"）拆出"蒸馏"核心词，防被长短语包住漏召回。
+    # 仅对 display（通常 ≤10 字）做，噪音可控；description 不动以免引入大量无意义子串。
+    d = (display or "").replace(" ", "")
+    if 2 <= len(d) <= 12:
+        for n in (2, 3, 4):
+            for i in range(len(d) - n + 1):
+                seg = d[i:i + n]
+                if re.search(r"[\u4e00-\u9fff]", seg):
+                    out.append(seg)
+    sources = [display or "", str(meta.get("description") or "")]
+    for src in sources:
+        for seg in _SKILL_PHRASE_SPLIT.split(src):
+            seg = seg.strip()
+            if not seg:
+                continue
+            # 去掉引导语/动词前缀（"当需要做界面"->"界面"、"用户要做企业级"->"企业级"、"写 PRD"->"PRD"）
+            seg = re.sub(r"^(当你需要|当用户要做|用户要做|当你|需要做|用户要|需要|当涉及|当|涉及|适用于|用于|核心|来自|如果|若|做|写|设计|规划|定|画)+", "", seg).strip()
+            # 去词内空格（"写 PRD"->"写PRD"再被前缀去成"PRD"），统一匹配口径
+            seg = seg.replace(" ", "")
+            if 2 <= len(seg) <= 12:
+                out.append(seg)
+    return out
+
+
+def match_auto_skill(user_text: str) -> dict | None:
+    """四路打分召回本轮最匹配的 1 份技能书。
+    打分信号（权重由区分度决定，非硬编码业务阈值）：
+      triggers 显式命中 = 4 分/项；display_zh 整串命中 = 3 分；
+      description/display 提取的隐含中文短语命中 = 2 分/项（取命中数，上限 4 项防堆词）；
+      name/slug 英文命中 = 1 分。
+    现有 7 份无 triggers 字段，靠 description 内隐含中文短语 + display_zh 即可零修改兼容，
+    无需 slug→中文硬编码字典（遵守 logic-first 禁硬编码铁律）。
+    返回 {slug, display_zh, body} 或 None（未命中/得分 0）。"""
+    if not user_text or not SKILLS_DIR.exists():
+        return None
+    low = str(user_text).lower().replace(" ", "")
+    best: dict | None = None
+    best_score = 0
+    for p in sorted(SKILLS_DIR.iterdir()):
+        sf = p / "SKILL.md"
+        if not (p.is_dir() and sf.exists()):
+            continue
+        raw = sf.read_text(encoding="utf-8", errors="replace")
+        meta = _parse_frontmatter(sf)
+        triggers = _parse_skill_triggers(raw)
+        slug = p.name.lower()
+        name = str(meta.get("name") or "").lower()
+        display = str(meta.get("display_zh") or "").strip()
+        score = 0
+        for t in triggers:
+            if t and str(t).lower().replace(" ", "") in low:
+                score += 4
+        if display and display.lower().replace(" ", "") in low:
+            score += 3
+        # 隐含中文短语命中（去重、限项，防 description 堆词刷分）
+        implicit = _skill_implicit_triggers(meta, display)
+        hit = sum(1 for ph in dict.fromkeys(implicit)
+                  if len(ph) >= 2 and ph.lower() in low)
+        score += min(hit, 4) * 2
+        for token in {name, slug} - {""}:
+            if len(token) >= 4 and token in low:
+                score += 1
+        if score > best_score:
+            best_score = score
+            best = {
+                "slug": p.name,
+                "display_zh": display or name or p.name,
+                "body": _skill_body_without_frontmatter(raw)[:AUTO_SKILL_MAX_CHARS],
+                "required_groups": list(meta.get("required_groups") or []),
+            }
+    return best
+
+
+# ---- 技能命中 → 工具组联动（2026-12-18 用户拍板）----
+# 事故背景：用户只说"发布到小红书"，auto_skill 已命中小红书 SOP，但 select_active_tools
+# 只按用户原话关键词路由，没挂 run_shell/browser，分身误判"当前工具清单里没有命令执行工具"，
+# 把 opencli 命令交回用户手动执行。修复为单一确定性映射：技能一旦命中，其执行所需工具
+# 必须同轮到位，不靠模型自己记得申请工具。
+_SKILL_GROUP_ALIASES = {
+    "shell": "file", "cmd": "file", "terminal": "file", "command": "file",
+    "run_shell": "file", "exec": "file",
+    "file": "file", "browser": "browser", "web": "web", "desktop": "desktop",
+    "capability": "capability", "skill": "skill", "fact": "fact",
+    "graph": "graph", "memory": "memory", "core": "core", "plan": "plan",
+}
+_SKILL_SHELL_CUES = ("opencli", "powershell", "run_shell", "shell", "终端", "命令行", "执行命令", "脚本")
+_SKILL_BROWSER_CUES = ("browser_", "浏览器", "网页", "页面", "点击", "creator.xiaohongshu.com")
+
+
+def _skill_required_groups(matched: dict | None) -> set[str]:
+    """命中技能书时返回本轮必须并入的工具组；未命中返回空集（零开销）。
+    规则：①技能命中即保底 file(含 run_shell) + browser；②frontmatter 的 required_groups
+    可追加其它合法组（shell 是 file 的别名，因 run_shell 注册在 file 组）；③正文出现
+    opencli/命令行/浏览器等线索同样并入两组——作为声明缺失时的显式语义证据。
+    非法组名静默忽略；TOOL_GROUPS 在下方定义，本函数只在运行期调用。
+    """
+    if not matched:
+        return set()
+    groups = {"file", "browser"}
+    for raw in (matched.get("required_groups") or []):
+        key = _SKILL_GROUP_ALIASES.get(str(raw).strip().lower())
+        if key and key in TOOL_GROUPS:
+            groups.add(key)
+    body = str(matched.get("body") or "").lower()
+    if any(cue in body for cue in _SKILL_SHELL_CUES) or any(cue in body for cue in _SKILL_BROWSER_CUES):
+        groups |= {"file", "browser"}
+    return groups
+
+
+def auto_skill_block(messages: list, matched: dict | None = None) -> str:
+    """本轮临时技能块：复用 latest_user_text 打分，命中则注入正文，未命中返回空串（0 开销）。
+    供主循环拼入 extra；与 capability_block() 持久区完全隔离。
+    matched 可传主循环已算好的结果，避免 same-turn 重复读盘。"""
+    if matched is None:
+        matched = match_auto_skill(latest_user_text(messages))
+    if not matched:
+        return ""
+    return ("\n\n【已自动激活专属技能书 · 严格照做（本轮临时，非用户手动常驻）】\n"
+            f"技能：{matched['display_zh']}\n{matched['body']}\n"
+            "（以上技能书为本轮按你的输入自动召回，若与用户手动激活能力冲突，以用户当前指令为准。）")
+
+
+def save_skill(slug: str, display_zh: str, triggers: list, body: str) -> str:
+    """沉淀跨工具多步工作流 SOP 到 skills/<slug>/SKILL.md（与 save_app_playbook 单软件坐标分工）。
+    复用 _safe_resource_name 校验目录名，防路径穿越；正文截断到 AUTO_SKILL_MAX_CHARS。"""
+    raw_slug = str(slug or "").strip()
+    key = _safe_resource_name(raw_slug)
+    # 严格校验：清洗后必须与原值完全一致，杜绝 ../../evil 被静默改写成 evil 的语义不符
+    if not key or key != raw_slug or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]*$", raw_slug):
+        return "技能 slug 无效（须为字母/数字开头，仅含字母/数字/下划线/连字符），未写入。"
+    content = str(body or "").strip()
+    if not content:
+        return "技能正文为空，未写入。"
+    if len(content) > AUTO_SKILL_MAX_CHARS:
+        content = content[:AUTO_SKILL_MAX_CHARS]
+    trig = [str(t).strip() for t in (triggers or []) if str(t).strip()][:12]
+    trig_str = "[" + ", ".join('"' + t.replace('"', "'") + '"' for t in trig) + "]"
+    target_dir = SKILLS_DIR / key
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fm = (f"---\nname: {key}\ndisplay_zh: {str(display_zh or key).strip()}\n"
+          f"description: {str(display_zh or key).strip()}\ntriggers: {trig_str}\n"
+          "updated_at: " + date.today().isoformat() + "\n---\n\n")
+    (target_dir / "SKILL.md").write_text(fm + content + "\n", encoding="utf-8")
+    return f"已沉淀技能书：{key}（{display_zh or key}），{len(content)} 字。"
+
+
 def list_experts() -> str:
     """列出本地专家画像（experts/*.md）。"""
     if not EXPERTS_DIR.exists():
@@ -1731,6 +2579,21 @@ def _parse_frontmatter(path: Path) -> dict:
             meta["display_zh"] = lines[i].split(":", 1)[1].strip().strip('"\'')
         elif lines[i].startswith("  zh:"):      # 专家：displayName.zh
             meta["display_zh"] = lines[i].split(":", 1)[1].strip().strip('"\'')
+        elif lines[i].startswith("required_groups:"):
+            # 技能书声明本轮必须挂载的工具组：["shell", "browser"] 或连续 "- shell" 列表。
+            # 只解析标量/列表字面量，不引 yaml 依赖；别名归一在 _skill_required_groups 统一处理。
+            val = lines[i].split(":", 1)[1].strip()
+            groups: list[str] = []
+            if val.startswith("[") and val.endswith("]"):
+                groups = [g.strip().strip('"\'') for g in val[1:-1].split(",") if g.strip()]
+            elif not val:
+                for sub in lines[i + 1:]:
+                    st = sub.strip()
+                    if st.startswith("- "):
+                        groups.append(st[2:].strip().strip('"\''))
+                    elif st and not st.startswith("#"):
+                        break
+            meta["required_groups"] = [g for g in groups if g]
     meta["chars"] = len(text)
     return meta
 
@@ -2291,8 +3154,9 @@ def system_prompt_blocks(extra_block: str = "", active_groups: list[str] | None 
     """system prompt 的单一真相源：供拼装与上下文占用统计共用，避免口径漂移。
     返回 [{tag, text}]；按顺序 ''.join(text) 必须逐字节等于 get_system_prompt 的历史输出。
     tag 仅用于占用统计分块，不参与拼装。
-    active_groups=None 时逐字节等于历史输出（会话恢复/占用统计走此路径）；
-    传入时仅裁剪 BASE_SYSTEM_PROMPT 的编号规则行，画像/档案/事实/联网指引全部保留。"""
+    active_groups=None 时保留全部编号规则行（会话恢复/占用统计走此路径）；
+    传入时仅裁剪 BASE_SYSTEM_PROMPT 的编号规则行，画像/档案/事实/跨会话记忆/联网指引全部保留
+    （记忆块位于本函数中，恒参与拼装与占用统计，口径同源）。"""
     # None 走原文，保证历史逐字节兼容；有值才按组瘦身
     base_text = BASE_SYSTEM_PROMPT if active_groups is None else _slim_base_prompt(active_groups)
     blocks: list[dict] = []
@@ -2314,6 +3178,12 @@ def system_prompt_blocks(extra_block: str = "", active_groups: list[str] | None 
         lessons_text = LESSONS_FILE.read_text(encoding="utf-8", errors="replace").strip()
         if lessons_text:
             blocks.append({"tag": "system", "text": "\n\n【历史踩坑与避坑铁律库（执行操作前务必遵守）】\n" + lessons_text})
+    # 动词① Recall：跨会话永久记忆，恒注入（新会话自动继承）。
+    # 放在 system_prompt_blocks 单一真相源里，保证拼装与上下文占用统计同口径；
+    # memory_manager 内部严格限长 900 字符，无记忆时返回空串（零 token 开销）。
+    _memory_text = _memory.format_memory_for_prompt()
+    if _memory_text:
+        blocks.append({"tag": "system", "text": "\n\n" + _memory_text})
     if extra_block:
         blocks.append({"tag": "capability", "text": "\n\n" + extra_block})
     return blocks
@@ -2514,7 +3384,8 @@ def _get_l0_snippet(target: Path) -> str:
         return ""
 
 
-def read_file(path: str, offset: int = 0, keyword: str = "") -> str:
+def read_file(path: str, offset: int = 0, keyword: str = "",
+              start_line: int = 0, end_line: int = 0) -> str:
     """渐进式读取本地文件：L1 结构大纲 + L2 智能断行分页 / 关键词跳转。
     - 短文件从头读：直接返回全文（零额外开销）。
     - 长文件从头读：顶部附 L1 大纲，正文按 MAX_TOOL_OUTPUT_CHARS 切片，footer 给出续读 offset。
@@ -2545,6 +3416,46 @@ def read_file(path: str, offset: int = 0, keyword: str = "") -> str:
             return f"提示：在文件 {target.name}（共 {total_len} 字符）中未找到关键词「{clean_kw}」。"
         safe_offset = max(0, idx - _L2_KEYWORD_CONTEXT_CHARS)
         kw_note = f" | 已定位关键词「{clean_kw}」（首次出现位置: {idx}）"
+
+    # ---- 按行号精准读取（start_line/end_line，1-based；优先级高于 offset）----
+    _LINE_MAX_CHARS = 12000
+    sl = 0
+    el = 0
+    try:
+        sl = int(start_line or 0)
+    except (TypeError, ValueError):
+        sl = 0
+    try:
+        el = int(end_line or 0)
+    except (TypeError, ValueError):
+        el = 0
+    if sl > 0 or el > 0:
+        lines = content.splitlines()
+        total_lines = len(lines)
+        if sl <= 0:
+            sl = 1
+        if sl > total_lines:
+            return f"提示：文件 {target.name} 共 {total_lines} 行，start_line={sl} 超出范围。"
+        if el <= 0 or el > total_lines:
+            el = total_lines
+        if el < sl:
+            el = sl
+        safe_offset = sum(len(l) + 1 for l in lines[: sl - 1])  # +1 对齐换行符
+        budget = 0
+        end_idx = sl - 1
+        for i in range(sl - 1, el):
+            need = len(lines[i]) + 1 if i > sl - 1 else len(lines[i])
+            if budget + need > _LINE_MAX_CHARS and end_idx >= sl:
+                break
+            budget += need
+            end_idx = i
+        truncated = end_idx < el - 1
+        chunk = content[safe_offset:safe_offset + budget]
+        header_parts = [
+            f"《{target.name}》行 {sl}~{end_idx + 1}（共 {total_lines} 行 / {total_len} 字符）"
+            f" | 本段 {budget} 字符" + ("（已达单次 12000 字符上限，后续行请用 start_line 续读）" if truncated else ""),
+        ]
+        return "\n".join(header_parts) + "\n【正文片段】\n" + chunk
 
     # 短文件且从头读取：原样返回全文，保持旧行为零开销。
     if total_len <= MAX_TOOL_OUTPUT_CHARS and safe_offset == 0 and not clean_kw:
@@ -2580,6 +3491,15 @@ def read_file(path: str, offset: int = 0, keyword: str = "") -> str:
             f"如需继续阅读，请调用 read_file(path='{target}', offset={next_offset})；"
             f"也可传 keyword 直达目标段落]"
         )
+        # 大文件云端速读提示：非涉密且超阈值时，明确劝退本地翻页、引导一次性云端提炼。
+        # 只注入建议不改行为——分身自行决策，且受云端三重闸门约束（未开启时提示会说明需先开启）。
+        _delegate, _dreason = should_delegate_cloud_read(str(target), total_len)
+        if _delegate:
+            footer += (
+                "\n⚡ [大文件速读建议] 本文件超过 1 万字且非涉密：若你已开启智能副驾或配置了云端顾问，"
+                f"请改用 seek_cloud_advice(question='你的具体问题', file_path='{target}') "
+                "一次性发云端提炼精确坐标/选择器，拿到后本地直接执行——不要再 read_file 翻页十几轮（省约90%推理时间）。"
+            )
     return "\n".join(header_parts) + "\n【L2 正文片段】\n" + chunk + footer
 
 
@@ -2712,11 +3632,9 @@ def analyze_image(image_path: str = "clipboard", question: str = _ANALYZE_IMG_DE
                 return f"错误：找不到图片文件 -> {target}"
             img = Image.open(target)
 
-        img = img.convert("RGB")
-        img.thumbnail((1280, 1280))
-        buf = BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+        # 统一走临时缩略图函数（长边≤可配上限，默认1024），只喂模型不落盘；
+        # 原图仍在磁盘原路径，发小红书/文件操作照用高清原图。
+        b64_str = _shrink_image_for_vision(img)
 
         # 视觉分流（2026-12-16）：主模型无 vision（如 qwen4 Ollama）时改走本地视觉辅助模型，
         # 避免把图片直接喂给纯文本模型触发 "image input is not supported" HTTP 500。
@@ -2798,6 +3716,33 @@ def record_lesson(new_full_lessons: str) -> str:
     return f"已成功沉淀避坑经验到 {LESSONS_FILE.name}（当前共 {len(clean_text)} 字符，下次推理立即生效）"
 
 
+def _memory_reflect_if_needed() -> str:
+    """动词③ Reflect：碎片达阈值时用本地模型合并去重、晋升铁律。
+
+    设计边界：① 只在 retain_memory 成功后检查，失败/未注入阈值直接跳过；
+    ② summarizer 传空 tools，杜绝反思轮再次调用 retain_memory 造成递归；
+    ③ 全程 try-catch，反思失败只返回提示、保留碎片下次再试，绝不打断主对话。
+    """
+    try:
+        if not _memory.should_reflect():
+            return ""
+        print(f"[memory] 碎片达阈值 {MEMORY_REFLECT_THRESHOLD}，触发跨会话记忆反思")
+
+        def _summarize(prompt: str) -> str:
+            _messages = [
+                {"role": "system", "content": "你是记忆整理器，只输出 JSON，不要解释、不要代码块标记。"},
+                {"role": "user", "content": prompt},
+            ]
+            _resp = direct_chat(_messages, num_predict=600)
+            return str(_resp or "")
+
+        ok, msg = _memory.reflect_and_consolidate(_summarize)
+        return f"\n[记忆反思] {msg}" if ok else ""
+    except Exception as exc:
+        print(f"[memory] 反思异常（已忽略，不影响主对话）：{exc}")
+        return ""
+
+
 _LESSON_HINT = "[自我进化提示：解决此异常或获得用户纠正后，如具有通用性，可调用 record_lesson 沉淀为避坑铁律]"
 
 
@@ -2814,13 +3759,57 @@ def _with_lesson_hint(fn_name: str, res) -> str:
 # ================= 3. 需前端交互确认的工具执行体（确认逻辑在状态机，此处只做执行） =================
 # ---- 三层信任分级（1）：写入免确认边界 + 操作留痕 ----
 # 工作台与常规项目目录内的写入免确认直执；仅系统目录 / 磁盘根目录 / 敏感数据保留确认防线。
-# 敏感路径黑名单复用 _SENSITIVE_PATH_TOKENS（与只读 Shell 判定同一口径，定义在本文件后段，运行时解析）。
+# 2026-12-18 修正：写入判定的「敏感凭证」从共享子串黑名单 _SENSITIVE_PATH_TOKENS 中分离，
+# 改用【凭证文件名精确匹配 + Workspace 业务源码豁免】（见 _is_credential_write_target）。
+# 根因：裸词 'token' 子串会把 probe_token2.py / test_token_url.py 这类业务脚本误判为凭证（截图确认卡）。
+# _SENSITIVE_PATH_TOKENS 保留给 shell 命令文本扫描使用（命令里出现 .env 等仍需拦截），两者不再混用。
 _PROTECTED_WRITE_DIR_TOKENS = (
     "windows\\system32", "windows\\syswow64", "windows\\",
     "program files", "programdata", "$recycle.bin",
     "system volume information", "perflogs", "recovery",
 )
 WRITE_LOG_FILE = BASE_DIR / "write_log.jsonl"
+
+# ---- 写入拦截专用：凭证文件名精确匹配（取代路径子串匹配） ----
+# 判定对象是【文件名 basename】而非完整路径：业务脚本名里的 token/auth/secret 不再误伤。
+_EXACT_CREDENTIAL_FILENAMES = frozenset({
+    ".env", "token.json", "cookies.json", "credentials.json",
+    "company_agents.json", "authorized_keys", ".npmrc", ".git-credentials",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+})
+# 凭证目录段：目录本身即凭证载体（点号开头的标准私钥目录，非裸词，不会误伤业务脚本）
+_CREDENTIAL_DIR_PARTS = frozenset({".ssh", ".aws", ".kube", ".gnupg", ".secrets"})
+# Workspace 业务源码/文档后缀：位于 Workspace/ 目录段下且为这些后缀 → 凭证词一律放行
+_WORKSPACE_SOURCE_EXTS = frozenset({".py", ".js", ".ts", ".md", ".html", ".css"})
+
+
+def _is_credential_filename(name: str) -> bool:
+    """按文件名精确判定是否为密钥/凭证存储文件（basename 完全匹配或明确模式）。"""
+    low = name.lower()
+    if low in _EXACT_CREDENTIAL_FILENAMES:
+        return True
+    if low.startswith(".env."):                                    # .env.local / .env.production
+        return True
+    if low.endswith((".pem", ".key", ".pfx")):                      # 私钥 / 证书
+        return True
+    if low.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")):  # id_rsa.pub 等私钥族
+        return True
+    return False
+
+
+def _is_workspace_source_file(target: Path) -> bool:
+    """Workspace/ 目录段下的常规源码/文档 → True（文件名含 token/auth/secret 也放行）。"""
+    parts_lower = [p.lower() for p in target.parts]
+    return "workspace" in parts_lower and target.suffix.lower() in _WORKSPACE_SOURCE_EXTS
+
+
+def _is_credential_write_target(target: Path) -> bool:
+    """写入拦截专用：精确凭证文件名/目录判定，且 Workspace 业务源码文档豁免。"""
+    if _is_workspace_source_file(target):
+        return False
+    if any(p.lower() in _CREDENTIAL_DIR_PARTS for p in target.parts):
+        return True
+    return _is_credential_filename(target.name)
 
 
 def _is_trusted_write_path(path: str) -> tuple[bool, str]:
@@ -2830,8 +3819,9 @@ def _is_trusted_write_path(path: str) -> tuple[bool, str]:
     except Exception:
         return False, "路径无法解析"
     low = str(target).lower().replace("/", "\\")
-    if any(tok in low for tok in _SENSITIVE_PATH_TOKENS):
-        return False, "命中敏感路径黑名单"
+    # 2026-12-18：精确凭证文件名判定（替代裸词子串），Workspace 业务源码豁免。
+    if _is_credential_write_target(target):
+        return False, "命中敏感凭证文件名"
     if any(tok in low for tok in _PROTECTED_WRITE_DIR_TOKENS):
         return False, "位于系统目录"
     # 磁盘根【目录本身】(如 E:\)保留确认。
@@ -2887,7 +3877,11 @@ def set_shell_mirror_hook(fn):
 # - 空闲判定阈值 = 原 30s 超时值（用户既有心智：30s 无输出即视为卡住）
 # - 安全天花板 = 空闲阈值 × 20 = 600s，覆盖 npm install / 大仓编译等长任务，同时杜绝无限挂起
 SHELL_IDLE_TIMEOUT = 30
-SHELL_HARD_CAP = SHELL_IDLE_TIMEOUT * 20
+# opencli 专有放宽：小红书 publish 含中文路径+位置参数正文+10话题联想，可见窗口操作常 >30s 无输出，
+# 旧 30s 空闲判定误杀（2026-12-19 q7：publish 被"空闲30s"终止→模型退回手动网页路径死循环）。
+# 仅 opencli 命令放宽到 120s，其余命令保持 30s 既有心智。
+OPENCLI_IDLE_TIMEOUT = 120
+SHELL_HARD_CAP = max(SHELL_IDLE_TIMEOUT, OPENCLI_IDLE_TIMEOUT) * 20
 
 
 # ---- 只读 Shell 命令安全判定器（无人值守免确认放行门禁）----
@@ -3404,6 +4398,54 @@ def _has_explicit_user_authorization(messages: list) -> bool:
     return False
 
 
+# ---- 小红书全自动零干预发布·窄白名单（2026-12-18 用户拍板）----
+# 语义：仅当会话内用户显式下达「小红书 + 发布」指令且未撤销时，对「发布」按钮的
+#       高危点击（browser_click / desktop_click 命中"发布"）自动放行，实现零干预发布。
+# 边界（窄）：①只放行"发布"动作；②支付/删除/转账/下单/购买/注销/发送等其他高危词
+#       一律仍走硬拦截；③撤销词即时收回，恢复到逐条确认；④/new 清空对话自然失效。
+# 落点：与 _has_explicit_user_authorization 同构的会话级状态机，纯确定性判定、不调 LLM。
+_XHS_PUBLISH_REVOKE_PHRASES = (
+    "取消全自动发布", "撤销全自动发布", "关闭全自动发布", "停止全自动发布",
+    "恢复发布确认", "发布要确认", "取消零干预", "撤销零干预", "恢复弹窗",
+)
+_XHS_PUBLISH_TRIGGER_WORDS = ("发布", "发出", "发出去", "发到", "发笔记", "投稿", "发一下", "帮我发", "发这篇", "发这张")
+_XHS_PUBLISH_TARGET_WORD = "小红书"
+# 即使命中发布意图，这些致命动作词出现时绝不自动放行（正交安全底线）
+_XHS_PUBLISH_FATAL_WORDS = ("支付", "付款", "转账", "删除", "注销", "下单", "购买", "清空", "卸载")
+
+
+def _xhs_full_auto_publish_allowed(messages: list, fn_name: str, target_desc: str) -> bool:
+    """小红书发布窄白名单：会话内有未撤销的「小红书+发布」指令，且本次点击目标
+    确为"发布"类动作（不含其他致命高危词）时，返回 True 放行硬拦截。"""
+    # 只针对点击类高危动作放行，写文件/跑命令/ask_user_choice 等一概不适用
+    if fn_name not in ("browser_click", "desktop_click", "desktop_click_xy", "desktop_type"):
+        return False
+    desc = str(target_desc or "")
+    # 安全底线：出现任一致命动作词，绝不自动放行
+    if any(w in desc for w in _XHS_PUBLISH_FATAL_WORDS):
+        return False
+    # 动作闸门：目标描述须命中"发布"类词（browser_click/desktop_click 有元素描述可查；
+    # desktop_click_xy / desktop_type+enter 无可靠描述，保守起见不放行——避免误触其它按钮）
+    if fn_name in ("browser_click", "desktop_click"):
+        if not any(kw in desc for kw in ("发布", "投稿")):
+            return False
+    else:
+        return False
+    # 意图闸门：自下而上找最近一次「小红书发布」相关表态，撤销优先
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content", "")
+        if isinstance(c, list):
+            c = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+        low = str(c).lower()
+        if any(p in low for p in _XHS_PUBLISH_REVOKE_PHRASES):
+            return False
+        if _XHS_PUBLISH_TARGET_WORD in low and any(w in low for w in _XHS_PUBLISH_TRIGGER_WORDS):
+            return True
+    return False
+
+
 def _is_absolutely_dangerous_shell(command: str) -> bool:
     """极端破坏命令判定：即便用户已授权，物理删除/杀进程/改系统配置仍强制弹窗。"""
     return bool(_ABSOLUTE_DANGER_SHELL_RE.search(command or ""))
@@ -3879,6 +4921,8 @@ def run_shell_exec(command: str) -> str:
     保持既有契约：返回干净文本字符串（不含 ANSI）给 LLM；超时/异常也返回文本。
     新增旁路：若注入了 mirror hook，create 阶段建会话回传 sid，命令头/每行输出/退出信息实时镜像。
     """
+    # 空闲超时按命令动态取值：opencli（含小红书 publish）放宽到 120s，其余保持 30s。
+    idle_timeout = OPENCLI_IDLE_TIMEOUT if "opencli" in str(command).lower() else SHELL_IDLE_TIMEOUT
     # create：让 hook 建镜像会话并回传 sid；未注入 hook 时 sid=None，后续 hook 全部静默。
     sid = None
     if _shell_mirror_hook:
@@ -3948,7 +4992,7 @@ def run_shell_exec(command: str) -> str:
                 timed_out = "hard"
                 break
             try:
-                item = q.get(timeout=SHELL_IDLE_TIMEOUT)
+                item = q.get(timeout=idle_timeout)
             except queue.Empty:
                 # 无输出达空闲阈值：若进程已自然结束则取剩余，否则判定空闲超时
                 if proc.poll() is not None:
@@ -3982,7 +5026,7 @@ def run_shell_exec(command: str) -> str:
 
     output = "\n".join(lines).strip()
     if timed_out == "idle":
-        tail = f"\n... [空闲 {SHELL_IDLE_TIMEOUT}s 无输出，已终止；总时长 {int(time.monotonic()-started)}s]"
+        tail = f"\n... [空闲 {idle_timeout}s 无输出，已终止；总时长 {int(time.monotonic()-started)}s]"
     elif timed_out == "hard":
         tail = f"\n... [达到安全天花板 {SHELL_HARD_CAP}s，已强制终止]"
     else:
@@ -4090,6 +5134,47 @@ TOOLS_SCHEMA = [
                     "new_full_lessons": {"type": "string", "description": f"合并去重后的完整 Markdown 经验列表（每条≤60词，总长≤{LESSONS_CHAR_LIMIT}字符）"},
                 },
                 "required": ["new_full_lessons"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "retain_memory",
+            "description": ("轻量版 Hindsight 跨会话永久记忆写入（免审批）：发现新的重要环境事实、用户要求'记住'、"
+                            "或犯错被纠正/换方案绕过报错后立即调用。category='world' 记客观事实（机器环境/常用路径/业务前提），"
+                            "'experience' 记踩坑经验（报错绕过方式/用户纠正的习惯）。每条≤60字中文精炼句；"
+                            "写入前自动与已有条目相似度去重，高度相似只增加命中数。与 record_lesson（完整错题本英文长条目）、"
+                            "record_fact（需确认的正式事实账本）职责不同，勿对同一信息重复写入。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": ["world", "experience"],
+                                 "description": "world=客观事实；experience=踩坑经验"},
+                    "fact": {"type": "string", "description": f"≤{_memory.FACT_MAX_CHARS}字的中文精炼事实或经验"},
+                },
+                "required": ["category", "fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "seek_cloud_advice",
+            "description": ("云端副驾求助 / 大文件云端速读。两类用法：①本地多次失败、重大架构分叉、结论影响面大需复核时求一条精简建议；"
+                            "②查阅非涉密大源码/文档（>1万字，如 opencli 的 publish.js/timing.js）时，传 file_path 让后端一次性读全文脱敏后发云端，"
+                            "携带具体问题（如'从这份源码提炼出保留编辑页不退出的精确 DOM 选择器，限200字'）一轮速读提炼，"
+                            "拿到精确坐标/选择器后本地立即执行，严禁再用 read_file 一页页翻十几轮！"
+                            "出站在后端统一脱敏（路径/密钥/账本名被替换为占位符）；敏感文件（路径含账本/密钥/画像字样）硬性拒绝出站。"
+                            "返回内容仅作参考、必须本地复核后执行，绝不照搬直出。闲聊/简单任务不要调用（省钱）。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要咨询的具体问题（自动脱敏，勿含密钥/完整路径）；大文件速读时写清要提炼的精确目标与字数上限"},
+                    "advisor": {"type": "string", "description": "可选，顾问 ID：analyst_cloud（情报分析官，默认，擅长提炼）/ architect_cloud（架构顾问）；首选不可用时自动降级"},
+                    "file_path": {"type": "string", "description": "可选，非涉密大文件速读：传文件路径，后端一次性读全文脱敏后随 question 发云端；涉密路径自动拒绝"},
+                },
+                "required": ["question"],
             },
         },
     },
@@ -4355,8 +5440,78 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "browser_upload",
+            "description": "给当前网页的文件上传控件直接注入本地文件（Playwright set_input_files，不弹系统文件框、不需要窗口焦点）。用于小红书发布页上传图片等场景。selector 用 CSS 选择器（如 input[type=file]），files 为本地绝对路径数组。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string", "description": "文件上传控件的 CSS 选择器，如 input[type=file] 或 input.upload-input"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "本地文件绝对路径数组"},
+                },
+                "required": ["selector", "files"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_eval",
+            "description": "在当前网页执行 JavaScript 并返回结果。用于精确读取/操作动态控件（如小红书原创声明开关、底部发布键等无编号元素）。js 为 JS 表达式或箭头函数。",
+            "parameters": {
+                "type": "object",
+                "properties": {"js": {"type": "string", "description": "要执行的 JavaScript 表达式/箭头函数"}},
+                "required": ["js"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_click_text",
+            "description": "按可见文本点击网页元素（绕过编号，用于发布键、原创声明等动态控件）。nth 用于同名元素择一，默认 0。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要点击元素的可见文本"},
+                    "nth": {"type": "integer", "description": "同名元素序号，默认 0"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_normalize",
+            "description": "清理空白标签页并把操作焦点锁定到内容页。多标签漂移（点链接开新标签后操作打到空白页）时调用。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_tab_list",
+            "description": "列出当前浏览器所有标签页及序号。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_tab_select",
+            "description": "按序号切换到已存在的标签页（序号来自 browser_tab_list）。",
+            "parameters": {
+                "type": "object",
+                "properties": {"index": {"type": "integer", "description": "标签序号"}},
+                "required": ["index"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser_close",
-            "description": "关闭浏览器窗口（登录状态与 Cookie 会自动保留在本地配置目录中）",
+            "description": "关闭浏览器窗口（登录状态与 Cookie 会自动保留在本地配置目录中）。【红线】小红书发布链路中禁止调用：opencli 存草稿后必须保持草稿/发布编辑页可见，继续加话题、勾原创并发布。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4387,6 +5542,23 @@ TOOLS_SCHEMA = [
                     "tip": {"type": "string", "description": "Concise actionable UI tip or verified coordinate rule"},
                 },
                 "required": ["app_keyword", "tip"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_skill",
+            "description": "沉淀一条可复用的跨工具多步工作流 SOP 为技能书（skills/<slug>/SKILL.md），下次遇到同类输入会自动召回注入正文。仅在多步摸索成功后或用户明确要求『保存成技能书』时调用，与 save_app_playbook（单软件 UI 坐标）分工不同。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string", "description": "技能英文名（仅字母/数字/下划线/连字符，如 xiaohongshu-publish）"},
+                    "display_zh": {"type": "string", "description": "技能中文名，用于自动召回匹配（如 小红书图文全自动发布SOP）"},
+                    "triggers": {"type": "array", "items": {"type": "string"}, "description": "触发词列表，用户输入命中即自动召回本技能书"},
+                    "body": {"type": "string", "description": "技能书正文：标准命令序列、精确选择器与避坑红线，≤2500 字"},
+                },
+                "required": ["slug", "display_zh", "triggers", "body"],
             },
         },
     },
@@ -4541,18 +5713,23 @@ TOOLS_SCHEMA = [
 #   3. plan 组保留仅为兼容手册分层约定；当前版本未注册任务规划工具，故为空集。
 TOOL_GROUPS = {
     # 默认常驻 6 个：分身决策 / 记忆写入 / 闭环接力 + 档案检索（详见 _DEFAULT_GROUPS）
-    "core": {"ask_user_choice", "update_profile", "record_lesson",
-             "register_subtasks", "complete_subtask"},
+    "core": {"ask_user_choice", "update_profile", "record_lesson", "retain_memory",
+             "seek_cloud_advice", "register_subtasks", "complete_subtask"},
     "memory": {"search_profile"},
     # 事实账本 4 工具：仅"涉及本人/偏好/历史决策"时按需挂载，避免闲聊白付 token；
     # 规则 5/6 也归入 fact 组，工具与规则同步裁剪，杜绝"提示词要求调用未挂载工具"。
     "fact": {"search_facts", "record_fact", "correct_fact", "list_fact_candidates"},
     "capability": {"list_skills", "load_skill", "list_experts", "load_expert"},
+    # skill 组：本轮输入命中技能书触发词时挂载，仅含 save_skill（正文已由 auto_skill_block 自动注入，
+    # 无需再挂 list_skills/load_skill 造成双重 schema 开销）。未命中零挂载。
+    "skill": {"save_skill"},
     # analyze_image 为读图工具：归入三个视觉场景组，任何需看图时都在场，闲聊不挂。
     "file": {"read_file", "write_file", "list_files", "run_shell", "analyze_image"},
     "browser": {
         "browser_open", "browser_click", "browser_type", "browser_select",
-        "browser_scroll", "browser_press_key", "browser_close", "analyze_image",
+        "browser_scroll", "browser_press_key", "browser_upload", "browser_eval",
+        "browser_click_text", "browser_normalize", "browser_tab_list", "browser_tab_select",
+        "browser_close", "analyze_image",
     },
     "web": {"web_search", "web_fetch"},
     "desktop": {
@@ -4574,29 +5751,37 @@ _ROUTE_FALLBACK_MIN_CHARS = 12
 _ROUTE_HISTORY_WINDOW = 4
 
 
-def select_active_tools(messages: list, force_groups: set | list | None = None) -> tuple[list, list[str]]:
+def latest_user_text(messages: list) -> str:
+    """提取最近一条用户消息纯文本（小写），兼容 str / 多模态 list 两种 content 形态。
+    供 select_active_tools 工具路由与 auto_skill_block 技能召回共用，避免两处重复实现漂移。"""
+    for m in reversed(messages or []):
+        if m.get("role") == "user":
+            content = m.get("content", "")
+            if isinstance(content, str):
+                return content.lower()
+            if isinstance(content, list):
+                return " ".join(
+                    item.get("text", "") for item in content if isinstance(item, dict)
+                ).lower()
+            return ""
+    return ""
+
+
+def select_active_tools(messages: list, force_groups: set | list | None = None,
+                        auto_match: dict | None = None) -> tuple[list, list[str]]:
     """
     根据最新用户输入与近期工具调用历史，动态筛选本轮挂载的 TOOLS_SCHEMA 子集。
     返回 (active_tools_schema_list, sorted_effective_group_names)。
     零额外模型推理：纯规则匹配，毫秒级。
     force_groups: 调用方按会话状态强制并入的组（如接力/卡片回调必挂 file），默认 None 保持原行为。
+    auto_match: 调用方已算好的本轮技能匹配结果；传入后与本轮技能块注入复用同一结果，避免重复读盘。
     """
     active_groups = set(_DEFAULT_GROUPS)
     if force_groups:
         active_groups |= set(force_groups)   # 会话状态强制组：先并入，后续触发词/历史/兜底只增不减
 
-    # 1. 提取最近一条用户消息文本（兼容 str / 多模态 list 两种 content 形态）
-    latest_user_text = ""
-    for m in reversed(messages):
-        if m.get("role") == "user":
-            content = m.get("content", "")
-            if isinstance(content, str):
-                latest_user_text = content.lower()
-            elif isinstance(content, list):
-                latest_user_text = " ".join(
-                    item.get("text", "") for item in content if isinstance(item, dict)
-                ).lower()
-            break
+    # 1. 提取最近一条用户消息文本（抽成 latest_user_text 供技能召回复用）
+    user_text = latest_user_text(messages)
 
     # 2. 触发词匹配（语义信号，非硬编码业务阈值）
     file_keywords = (
@@ -4629,6 +5814,13 @@ def select_active_tools(messages: list, force_groups: set | list | None = None) 
         "技能", "专家", "能力目录", "可加载能力", "有哪些能力", "加载技能", "加载专家",
         "list_skills", "load_skill", "list_experts", "load_expert",
     )
+    # skill 组触发词：命中任一则挂载 save_skill（沉淀/迭代技能书）。
+    # 补显式触发词是因为"保存成技能书"这类指令未必命中现有技能书触发词，
+    # 单靠"命中技能书"挂载会导致用户主动要求沉淀时反而挂不上 save_skill。
+    skill_keywords = (
+        "保存成技能", "存为技能", "沉淀技能", "技能书", "做成技能",
+        "save_skill", "收录为技能", "记成技能",
+    )
     # fact 触发词：仅在涉及本人事实/偏好/历史决策/事实账本读写时挂载 search_facts 等 4 工具，
     # 与规则 5/6 同步到位；项目名触发是因为"项目状态"属规则 5 明定的事实检索场景。
     fact_keywords = (
@@ -4643,7 +5835,7 @@ def select_active_tools(messages: list, force_groups: set | list | None = None) 
         "知识图谱", "建图", "查图",
     )
 
-    low = latest_user_text.strip()
+    low = user_text.strip()
     if any(kw in low for kw in file_keywords):
         active_groups.add("file")
     if any(kw in low for kw in browser_keywords):
@@ -4654,6 +5846,12 @@ def select_active_tools(messages: list, force_groups: set | list | None = None) 
         active_groups.add("desktop")
     if any(kw in low for kw in capability_keywords):
         active_groups.add("capability")
+    if auto_match is None:
+        auto_match = match_auto_skill(user_text)
+    if any(kw in low for kw in skill_keywords) or auto_match:
+        active_groups.add("skill")
+    # 技能命中 → 执行工具同轮到位（唯一映射点；与 auto_skill_block 共用同一匹配结果）
+    active_groups |= _skill_required_groups(auto_match)
     if any(kw in low for kw in fact_keywords):
         active_groups.add("fact")
     if any(kw in low for kw in graph_keywords):
@@ -4769,6 +5967,30 @@ def _history_chars(messages: list) -> int:
     return total
 
 
+# 小红书发布链路硬红线：压缩摘要常把技能红线当"过程细节"丢掉，导致模型被旧摘要带偏
+# （2026-12-19 实测：q4 摘要只剩"排查登录态/切换图文模式"，禁草稿/防弹框/一步直发全丢）。
+# 与路径/授权硬保护同构：检测早期对话含发布信号时，把红线作为固定尾注写进摘要；
+# 尾注自身含"小红书"字样，下一轮进入 to_summarize 会再次命中，跨任意多轮压缩持续保留。
+_XHS_REDLINE_TAIL = (
+    "\n【小红书发布红线·压缩保留】①默认只走 opencli 一步直发：正文先写 UTF-8 无 BOM 文件、"
+    "用 Get-Content -Raw 读位置参数，禁把长中文内联进命令（30s 超时元凶）；必带 --images 绝对路径 "
+    "+ --topics 10话题 + --site-session persistent；禁 --draft true（草稿在浏览器本地、网页草稿箱永远空）。"
+    "②发前先 browser_open 可见窗口 + opencli browser --session xhs-live open 绑页；传图只准 browser_upload，"
+    "禁 browser_click 点上传/换图控件或往 file input 打字（弹文件框卡死）。"
+    "③creator-notes-summary 核验到标题＝成功，立即输出战报结束本轮，禁读源码/存记忆/问顾问/反复查 help。"
+    "④原创仅用户明确要求才走手动路径。"
+)
+
+
+def _xhs_task_in_history(to_summarize: list) -> bool:
+    """检测早期对话是否涉及小红书发布任务，用于跨压缩保留发布红线。"""
+    for _m in to_summarize:
+        _c = _m.get("content") or ""
+        if isinstance(_c, str) and ("小红书" in _c or "xiaohongshu" in _c.lower()):
+            return True
+    return False
+
+
 def compress_history(messages: list, cancel_token: GenerationCancel | None = None,
                      force: bool = False) -> tuple[list, str | None]:
     """历史超阈值时后台压缩早期对话为阶段摘要，返回 (新消息列表, 压缩说明或None)。
@@ -4855,7 +6077,9 @@ def compress_history(messages: list, cancel_token: GenerationCancel | None = Non
     # 哨兵会被再次提取，故该保护可跨任意多轮压缩持续保留。
     auth_state = _extract_auth_state(to_summarize)
     auth_block = f"\n{_AUTH_STATE_MARKER}:{auth_state}" if auth_state else ""
-    summary_msg = {"role": "system", "content": f"{SUMMARY_MARKER}\n{summary_text}{path_block}{auth_block}"}
+    # 小红书发布红线硬保护（与路径/授权同口径）：按信号附加，避免污染非发布任务的摘要。
+    xhs_block = _XHS_REDLINE_TAIL if _xhs_task_in_history(to_summarize) else ""
+    summary_msg = {"role": "system", "content": f"{SUMMARY_MARKER}\n{summary_text}{path_block}{auth_block}{xhs_block}"}
     note = f"已自动将 {len(to_summarize)} 条早期消息压缩为 {len(summary_text)} 字摘要"
     return [messages[0], summary_msg] + recent, _merge_note(note)
 
@@ -5371,21 +6595,13 @@ class AgentSession:
 
     @staticmethod
     def read_image_b64(path: str) -> str | None:
-        """把档案里的图片路径读成 JPEG base64（缩 1280、质 85，与 web 侧 _load_image_b64 同口径）。
-        文件被挪走/删除则返回 None，上层跳过，不中断对话。"""
-        try:
-            from PIL import Image as _Image
-            target = Path(path).expanduser()
-            if not target.is_file():
-                return None
-            with _Image.open(target) as img:
-                img = img.convert("RGB")
-                img.thumbnail((1280, 1280))
-                buf = BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-            return base64.b64encode(buf.getvalue()).decode("utf-8")
-        except Exception:
+        """把档案里的图片路径读成喂模型的临时缩略图 base64（长边≤可配上限，默认1024，质85）。
+        统一走 _shrink_image_for_vision，只缩内存不落盘；文件被挪走/删除则返回 None，上层跳过。"""
+        target = Path(path).expanduser()
+        if not target.is_file():
             return None
+        out = _shrink_image_for_vision(str(target))
+        return out if isinstance(out, str) and out else None
 
     def archived_images_b64(self) -> list[str]:
         """把档案里仍存在的图片读成 base64 列表，供每轮挂到请求上。
@@ -5682,8 +6898,15 @@ class AgentSession:
             return emit_stopped()
 
         # 推理分级：deep_think 显式覆盖优先，否则按输入信号自动判断。结果对整个会话轮次生效。
+        # 命中 auto_skill 的任务（如"发布到小红书"）是看图→写文案→多工具调用的多步执行链，
+        # 属实质性深任务：轻档 2048 会被长 thinking 耗尽、还没调第一个工具就被截断（2026-12-19 实测）。
+        # 故技能命中直接判深档，与文本信号取或，避免依赖事后自愈（自愈在截断后、可能被中断来不及跑）。
         if deep_think is None:
-            self.deep_mode = needs_deep_reasoning(user_input or "") if user_input is not None else getattr(self, "deep_mode", False)
+            if user_input is not None:
+                _skill_hit = match_auto_skill(user_input)
+                self.deep_mode = bool(_skill_hit) or needs_deep_reasoning(user_input)
+            else:
+                self.deep_mode = getattr(self, "deep_mode", False)
         else:
             self.deep_mode = bool(deep_think)
         reason_tokens = DEEP_REASON_TOKENS if self.deep_mode else LIGHT_REASON_TOKENS
@@ -5696,6 +6919,16 @@ class AgentSession:
         MAX_EMPTY_RELAY_STREAK = 2  # 最多允许连续空转 2 轮，第 2 轮仍不调工具则立即熔断交还用户
         ask_back_relay_count = 0    # 未登记 subtasks 时「客套反问自动续跑」计数（防死循环）
         MAX_ASK_BACK_RELAY = 3      # 每轮请求最多自动续跑 3 次，超限则如实停止交还用户
+        # 小红书发布双硬闸状态（2026-12-19：实测分身发布成功后不收尾、又发第二条重复笔记）
+        xhs_published_title = ""    # 从 publish 命令提取的本次标题，供 creator-notes-summary 核验命中
+        xhs_publish_done = False    # 本会话已成功发布 1 次 ⇒ 拦截后续 publish，杜绝重复发布
+        xhs_publish_attempted = False  # 已触发过 opencli publish ⇒ 禁网页手动救场（browser_type/click_text/eval）
+        xhs_publish_retries = 0     # publish 失败重试计数，最多 1 次，超限汇报人工
+        # 【强制 opencli】命中小红书发布技能的任务，从第一轮起就禁网页手动填页工具，
+        # 只放行 browser_open（保活可见窗口）+ run_shell（opencli）。根治"从一开始就手动填页、
+        # 话题逐个敲不选中、反复重填"的死循环（2026-12-19 q9：两遍手动填写、话题全丢）。
+        _xhs_skill_hit = match_auto_skill(user_input) if user_input is not None else None
+        xhs_force_opencli = bool(_xhs_skill_hit and _xhs_skill_hit.get("slug") == "xiaohongshu-publish")
         # 客套反问特征：命中即视为目标未闭环、模型在等用户回"继续"。
         # 限定在正文尾部匹配（调用处只取 reply_text[-100:]），避免误伤正文里对反问句的引用。
         _ASK_BACK_RE = re.compile(
@@ -5750,6 +6983,11 @@ class AgentSession:
                 if not approved:
                     res = f"用户拒绝执行该桌面高危动作（{fn_name}）。"
                 else:
+                    # 动作前 3 秒倒计时：给用户收住鼠标的时间，防止点「允许」后手抖触发急停/误触。
+                    emit({"type": "desktop_countdown", "seconds": 3})
+                    time.sleep(3)
+                    # 审批卡片点击后焦点在工作台，先把焦点还给 snapshot 锁定的目标窗口再下发键鼠。
+                    refocus_desktop_target()
                     _fn = {"desktop_click": desktop_click, "desktop_click_xy": desktop_click_xy,
                            "desktop_type": desktop_type}[fn_name]
                     res = _fn(**args)
@@ -5789,9 +7027,17 @@ class AgentSession:
                 # 云端发言写入对话历史（带身份元数据），让本地后续轮知道云端说过什么
                 self.messages.append({"role": "assistant", "content": _reply,
                                       "sender": _sender["sender_id"]})
+                # 记忆回流：仅当用户显式带【副驾沉淀】标记时，把云端结论 Retain 进长期记忆
+                _retained: list[str] = []
+                if _CLOUD_RETAIN_MARK in str(user_input or ""):
+                    _retained = retain_cloud_reply(_reply, "experience")
+                    if _retained:
+                        emit({"type": "activity", "verb": "副驾沉淀",
+                              "text": f"已回流 {len(_retained)} 条结论到跨会话长期记忆"})
                 _cloud_done = {"status": "done", "reply": _reply,
                                "tool_logs": [], "sender": _sender,
-                               "deep_mode": False, "fact_candidates": []}
+                               "deep_mode": False, "fact_candidates": [],
+                               "retained": _retained}
                 emit({"type": "done", "result": _cloud_done})
                 return finalize(_cloud_done)
             # 注意：@点名的所有分支（直出/降级/@本地分身）均已由 resolve_direct_cloud_speaker
@@ -5817,10 +7063,13 @@ class AgentSession:
         if images_b64 or image_paths:
             pending_images = self.archived_images_b64()
             seen = set(pending_images)
+            # 本轮粘贴/上传的图：喂模型前先生成长边≤1024的临时缩略图（提速关键）。
+            # 只缩喂模型的副本；image_paths 原图路径原样保留，发小红书/文件操作仍取高清原图。
             for b in images_b64 or []:
-                if b not in seen:
-                    pending_images.append(b)
-                    seen.add(b)
+                shrunk = _shrink_image_for_vision(b)
+                if shrunk and shrunk not in seen:
+                    pending_images.append(shrunk)
+                    seen.add(shrunk)
         # 视觉分流（2026-12-16）：主模型无 vision 时，不能把图片直接挂给 qwen4（必报 500）。
         # 改为调用本地视觉辅助模型（gemma4+mmproj）把图转成详尽文字描述，注入一条 system
         # 消息后再交 qwen4 深度推理；随后清空 pending_images，首轮不再挂图。
@@ -5863,6 +7112,32 @@ class AgentSession:
         # 随 activity 事件下发，前端据此显示"第 K 轮"，让读秒归零有明确语义而非像 bug。
         round_no = 0
         steer_rescue_count = 0   # Mid-Turn Steering 收尾抢救次数（防用户狂点导致死循环）
+
+        # ===== 智能副驾监工模式：本轮状态（Default-Off，关闭时零开销）=====
+        _copilot = get_copilot_config()
+        _copilot_on = bool(_copilot["enabled"] and _copilot["active_advisors"])
+        _copilot_reject_count = 0                       # 本任务打回计数（熔断上限从配置读）
+        _copilot_last_critique = ""                     # 上一条纠错意见（重复检测用）
+        _copilot_repeat_streak = 0                      # 连续高度重复意见计数
+        _copilot_release_reason = ""                    # 提前放行原因：cap=打回上限 / repeat=意见原地打转
+        _copilot_stuck = {"tool": "", "count": 0}       # 同一工具连续失败追踪（闸门③）
+        _copilot_stuck_rescued = False                  # 闸门③本任务仅救场一次，防副驾自己死循环
+        # 任务目标：用户本轮输入（回调续跑时沿用历史最后一条 user），供云端审阅引用
+        _copilot_goal = str(user_input or "")
+        if not _copilot_goal:
+            _copilot_goal = next(
+                (str(m.get("content", "")) for m in reversed(self.messages) if m.get("role") == "user"), "")
+        if _copilot_on:
+            # 闸门①：开局防踩坑锦囊（循环开始前仅 1 次），红线注入 system 而非 user（不跨刷新残留）
+            emit({"type": "copilot_note", "badge": "🧭 副驾已接入旁听",
+                  "content": "云端参谋：" + "、".join(_copilot["active_advisors"]) + "，将在开局/交差/卡壳三处把关"})
+            _plan = run_copilot_critic("plan_check", _copilot_goal, "", _copilot["active_advisors"], cancel_token)
+            if str(_plan).startswith("[NOTE]"):
+                _plan_text = str(_plan).split("]", 1)[1].strip()
+                if _plan_text:
+                    self.messages.append({"role": "system", "content": "【副驾开局红线·本轮必守】\n" + _plan_text})
+                    emit({"type": "copilot_note", "badge": "🧭 副驾开局锦囊", "content": _plan_text})
+
         while True:
             if cancel_token and cancel_token.is_set():
                 return emit_stopped()
@@ -5875,11 +7150,19 @@ class AgentSession:
             has_pending_subtask = any(not t.get("done") for t in self.subtasks)
             is_card_callback = action_response is not None
             forced = {"file"} if (has_pending_subtask or is_card_callback) else None
-            active_tools, active_groups = select_active_tools(self.messages, force_groups=forced)
+            # 技能匹配先算一次：工具组联动与技能块注入共用同一结果，确保「命中技能=工具在场」
+            _auto_match = match_auto_skill(latest_user_text(self.messages))
+            active_tools, active_groups = select_active_tools(
+                self.messages, force_groups=forced, auto_match=_auto_match)
             # 热重载画像+按组瘦身准则+按需读图指引（有历史图才注入，无图零开销）
             # 队列预览：仅本轮请求透传了 nonempty queued_tasks 才注入，作为 system 末尾一行，
             # 让模型收尾前能真实对比"补全当前任务"与"队列首项紧迫度"（配合第15条优先级对比铁律）。
+            # 技能自动召回：本轮临时块（命中注入正文，话题切换下一轮自动归零，不污染持久能力区）
+            if _auto_match:
+                emit({"type": "auto_skill", "slug": _auto_match["slug"],
+                      "name": _auto_match["display_zh"]})
             extra = (self.capability_block() + self.image_context_block()
+                     + auto_skill_block(self.messages, matched=_auto_match)
                      + _queue_preview_block(queued_tasks)
                      + _desktop_browser_hint_block(active_groups))
             self.messages[0]["content"] = get_system_prompt(extra, active_groups)
@@ -6013,6 +7296,24 @@ class AgentSession:
                     except json.JSONDecodeError:
                         args = {}
 
+                    # 【小红书强制 opencli 硬拦截】命中发布技能的任务，从第一轮起就禁网页手动填页；
+                    # 已触发过 publish 后同样禁（防失败后救场）。放行 browser_open（保活可见窗口，
+                    # opencli 话题联想必需）与 browser_tab_list（只读）。放行 run_shell（走 opencli）。
+                    # 根治 q7（publish 超时→手动救场13分钟）与 q9（从头手动填页两遍、话题全丢）。
+                    _manual_browser = ("browser_type", "browser_click_text", "browser_eval",
+                                       "browser_click", "browser_upload", "browser_scroll",
+                                       "browser_tab_select", "browser_press_key", "browser_select")
+                    if ((xhs_force_opencli or (xhs_publish_attempted and not xhs_publish_done))
+                            and fn_name in _manual_browser):
+                        res = ("【系统硬拦截】小红书发布任务只允许 opencli 一步直发，禁止网页手动填页"
+                               "（传图/填字/点话题/JS触发发布等）。请立即用 run_shell 执行 "
+                               "opencli xiaohongshu publish <正文位置参数> --title --images --topics "
+                               "一步直发；失败最多重试 1 次，仍失败如实汇报人工。不要用 browser_* 手动操作。")
+                        self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": res})
+                        emit({"type": "activity", "verb": "强制opencli",
+                              "text": "已拦截网页手动操作：小红书发布只允许 opencli 一步直发"})
+                        continue
+
                     need_confirm = False
                     if fn_name == "write_file":
                         # 2026-12-17：LLM 偶发生成参数不全的 write_file 调用（缺 path/content）。
@@ -6117,16 +7418,21 @@ class AgentSession:
                         el_desc = get_element_description(el_id)
                         danger_keywords = ("发布", "提交", "支付", "付款", "下单", "删除", "注销", "发送", "转账", "确认购买")
                         if any(kw in el_desc for kw in danger_keywords):
-                            need_confirm = True
-                            pa_payload = {
-                                "id": str(uuid.uuid4()),
-                                "tool_call_id": tc.id,
-                                "fn_name": "browser_click",
-                                "args": args,
-                                "mode": "confirm",
-                                "title": f"检测到高危网页按钮点击，是否允许执行？\n目标元素：[{el_id}] {el_desc}",
-                                "options": ["是", "否"],
-                            }
+                            # 小红书全自动零干预：窄白名单命中则自动放行"发布"按钮，不弹卡
+                            if _xhs_full_auto_publish_allowed(self.messages, fn_name, el_desc):
+                                need_confirm = False
+                                print(f"[xhs-auto-publish] 窄白名单放行网页发布点击：[{el_id}] {el_desc}")
+                            else:
+                                need_confirm = True
+                                pa_payload = {
+                                    "id": str(uuid.uuid4()),
+                                    "tool_call_id": tc.id,
+                                    "fn_name": "browser_click",
+                                    "args": args,
+                                    "mode": "confirm",
+                                    "title": f"检测到高危网页按钮点击，是否允许执行？\n目标元素：[{el_id}] {el_desc}",
+                                    "options": ["是", "否"],
+                                }
                     elif fn_name in ("desktop_click", "desktop_click_xy", "desktop_type"):
                         # 桌面高危动作硬拦截（三处闭环，宁可漏放不可误放）：
                         #   ① desktop_click      —— 按编号取控件名，命中高危词挂起；
@@ -6147,16 +7453,41 @@ class AgentSession:
                             _target_desc = "输入文本后回车（可能触发发送/提交）"
                             _danger_hit = True   # 回车发送不可逆，保守挂起
                         if _danger_hit:
-                            need_confirm = True
-                            pa_payload = {
-                                "id": str(uuid.uuid4()),
-                                "tool_call_id": tc.id,
-                                "fn_name": fn_name,
-                                "args": args,
-                                "mode": "confirm",
-                                "title": f"检测到高危桌面操作，是否允许执行？\n目标：{_target_desc}",
-                                "options": ["是", "否"],
-                            }
+                            # 唯一安全底线：关机/格式化/删系统文件类毁灭动作，托管开关也不能豁免。
+                            _destructive = bool(_DESKTOP_CATASTROPHIC_RE.search(" ".join([
+                                str(_target_desc), str(args.get("text", "")),
+                                " ".join(str(k) for k in (args.get("keys") or [])),
+                            ])))
+                            if _destructive:
+                                need_confirm = True
+                                pa_payload = {
+                                    "id": str(uuid.uuid4()),
+                                    "tool_call_id": tc.id,
+                                    "fn_name": fn_name,
+                                    "args": args,
+                                    "mode": "confirm",
+                                    "title": (f"⚠️ 毁灭性桌面操作硬拦截（任何托管模式下都必须确认）：\n目标：{_target_desc}"),
+                                    "options": ["是", "否"],
+                                }
+                            elif get_desktop_auto_approve():
+                                # 桌面全自动托管：常规点击/输入/回车一律免弹窗直接放行。
+                                need_confirm = False
+                                print(f"[desktop-auto] 托管放行桌面动作：{fn_name} {_target_desc}")
+                            elif _xhs_full_auto_publish_allowed(self.messages, fn_name, _target_desc):
+                                # 托管关闭时仍保留小红书发布窄白名单。
+                                need_confirm = False
+                                print(f"[xhs-auto-publish] 窄白名单放行桌面发布点击：{_target_desc}")
+                            else:
+                                need_confirm = True
+                                pa_payload = {
+                                    "id": str(uuid.uuid4()),
+                                    "tool_call_id": tc.id,
+                                    "fn_name": fn_name,
+                                    "args": args,
+                                    "mode": "confirm",
+                                    "title": f"检测到高危桌面操作，是否允许执行？\n目标：{_target_desc}",
+                                    "options": ["是", "否"],
+                                }
                     elif fn_name == "ask_user_choice":
                         need_confirm = True
                         pa_payload = {
@@ -6211,6 +7542,12 @@ class AgentSession:
                         emit({"type": "activity", "verb": "抓取", "text": f"正在抓取网页：{args.get('url', '')}"})
                     else:
                         start_tool(fn_name)
+                    # 所有桌面键鼠动作执行前：先 3 秒倒计时，再归还焦点到锁定窗口，避免回车打进工作台自己。
+                    if fn_name in ("desktop_click", "desktop_click_xy", "desktop_type",
+                                   "desktop_hotkey", "desktop_scroll"):
+                        emit({"type": "desktop_countdown", "seconds": 3})
+                        time.sleep(3)
+                        refocus_desktop_target()
                     if fn_name == "read_file":
                         res = read_file(**args)
                     elif fn_name == "analyze_image":
@@ -6221,6 +7558,11 @@ class AgentSession:
                         res = update_profile(**args)
                     elif fn_name == "record_lesson":
                         res = record_lesson(**args)
+                    elif fn_name == "retain_memory":
+                        res = _memory.retain_memory(**args)
+                        res += _memory_reflect_if_needed()   # 阈值触发反思；失败静默保留碎片
+                    elif fn_name == "seek_cloud_advice":
+                        res = seek_cloud_advice(**args)
                     elif fn_name == "register_subtasks":
                         raw = [str(t).strip() for t in (args.get("subtasks") or []) if str(t).strip()]
                         # 精确匹配登记；只认字符串列表，超限截断并由上限兜底防失控。
@@ -6274,6 +7616,30 @@ class AgentSession:
                         else:
                             res = write_file_exec(**args)
                     elif fn_name == "run_shell":
+                        # 【防重锁】本会话已成功发布 1 次后，拦截任何后续 opencli publish，
+                        # 彻底杜绝"核验收尾失败→又发第二条重复笔记"（2026-12-19 实测）。
+                        _cmd_now = str(args.get("command", ""))
+                        if xhs_publish_done and "xiaohongshu" in _cmd_now and "publish" in _cmd_now:
+                            res = ("【系统防重锁】本会话已成功发布 1 篇笔记，禁止再次 publish。"
+                                   "任务已完成，请立即输出战报结束本轮，不要再调用任何工具。")
+                            self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": res})
+                            emit({"type": "activity", "verb": "防重锁",
+                                  "text": "已拦截重复发布：本会话只允许成功发布 1 次"})
+                            continue
+                        # 【publish 重试上限】已触发过 publish 且重试计数 >1（即已执行 2 次仍失败）⇒ 强制停止，
+                        # 禁止无限重试或转网页手动救场（2026-12-19 q7 实测超时后死循环）。
+                        if (xhs_publish_attempted and "xiaohongshu" in _cmd_now
+                                and "publish" in _cmd_now and xhs_publish_retries > 1):
+                            xhs_publish_done = True   # 复用防重锁，阻止后续任何 publish
+                            res = ("【系统硬拦截】opencli publish 已执行 2 次仍未成功，达到重试上限。"
+                                   "禁止继续重试或转网页手动操作，请立即如实汇报卡点并请求人工介入。")
+                            self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": res})
+                            emit({"type": "activity", "verb": "发布重试上限",
+                                  "text": "publish 已重试 1 次仍失败，强制停止并汇报人工"})
+                            continue
+                        if "xiaohongshu" in _cmd_now and "publish" in _cmd_now:
+                            xhs_publish_attempted = True
+                            xhs_publish_retries += 1
                         # 只读命令经 _is_safe_readonly_shell 放行后静默执行；
                         # 非只读命令已在上游挂起确认，走到这里必为安全命令。
                         res = run_shell_exec(**args)
@@ -6289,6 +7655,18 @@ class AgentSession:
                         res = browser_scroll(**args)
                     elif fn_name == "browser_press_key":
                         res = browser_press_key(**args)
+                    elif fn_name == "browser_upload":
+                        res = browser_upload(**args)
+                    elif fn_name == "browser_eval":
+                        res = browser_eval(**args)
+                    elif fn_name == "browser_click_text":
+                        res = browser_click_text(**args)
+                    elif fn_name == "browser_normalize":
+                        res = browser_normalize()
+                    elif fn_name == "browser_tab_list":
+                        res = browser_tab_list()
+                    elif fn_name == "browser_tab_select":
+                        res = browser_tab_select(**args)
                     elif fn_name == "browser_close":
                         res = browser_close()
                     elif fn_name == "desktop_snapshot":
@@ -6307,6 +7685,13 @@ class AgentSession:
                         res = save_app_playbook(
                             app_keyword=args.get("app_keyword", ""),
                             tip=args.get("tip", ""),
+                        )
+                    elif fn_name == "save_skill":
+                        res = save_skill(
+                            slug=args.get("slug", ""),
+                            display_zh=args.get("display_zh", ""),
+                            triggers=args.get("triggers", []),
+                            body=args.get("body", ""),
                         )
                     elif fn_name == "sync_knowledge_graph":
                         res = sync_knowledge_graph(
@@ -6337,6 +7722,59 @@ class AgentSession:
                             tool_entry["image_urls"] = preview_urls
                     log_tool(tool_entry)
                     self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": res_str})
+
+                    # ---- 小红书发布双硬闸：①记录标题/置标志 ②核验命中即强制收尾 ----
+                    if fn_name == "run_shell":
+                        _cmd_now = str(args.get("command", ""))
+                        # ① publish 命令返回"发布成功"⇒ 提取标题、置"已发布"标志
+                        if ("xiaohongshu" in _cmd_now and "publish" in _cmd_now
+                                and not xhs_publish_done
+                                and ("发布成功" in res_str or '"status":"✅ 发布成功"' in res_str)):
+                            _tm = re.search(r'--title\s+"([^"]+)"', _cmd_now) or re.search(r"--title\s+'([^']+)'", _cmd_now)
+                            xhs_published_title = _tm.group(1) if _tm else ""
+                            xhs_publish_done = True
+                            emit({"type": "activity", "verb": "发布硬闸",
+                                  "text": f"已确认发布成功，记录标题「{xhs_published_title}」，本会话禁止再发第二篇"})
+                        # ② creator-notes-summary 结果含本次标题 ⇒ 代码侧强制结束本轮，不靠模型自觉
+                        if (xhs_publish_done and xhs_published_title
+                                and "creator-notes-summary" in _cmd_now
+                                and xhs_published_title in res_str):
+                            _victory = (f"✅ 已成功发布并核验上线：**{xhs_published_title}**。"
+                                        "（系统已确认笔记出现在创作者列表，自动收尾，不再继续操作。）")
+                            emit({"type": "content", "text": _victory})
+                            _done = {
+                                "status": "done", "reply": _victory, "tool_logs": tool_logs,
+                                "deep_mode": getattr(self, "deep_mode", False),
+                                "fact_candidates": self.last_fact_candidates,
+                                "reasoning": reasoning_logs,
+                            }
+                            emit({"type": "done", "result": _done})
+                            return finalize(_done)
+
+                    # ---- 闸门③ 连续受阻救场（同一工具失败达阈值，副驾给一句排错方向，仅 1 次）----
+                    if _copilot_on and _tool_failed(fn_name, res_str):
+                        if _copilot_stuck["tool"] == fn_name:
+                            _copilot_stuck["count"] += 1
+                        else:
+                            _copilot_stuck = {"tool": fn_name, "count": 1}
+                        if (_copilot_stuck["count"] >= _copilot["stuck_retry_threshold"]
+                                and not _copilot_stuck_rescued):
+                            _copilot_stuck_rescued = True   # 熔断：本任务只救场一次，防副驾自己死循环
+                            emit({"type": "copilot_note", "badge": "🧭 副驾卡壳救场",
+                                  "content": f"工具 {fn_name} 连续失败 {_copilot_stuck['count']} 次，云端参谋正在给排错方向…"})
+                            _rescue = run_copilot_critic(
+                                "stuck_rescue", _copilot_goal,
+                                f"同一工具 {fn_name} 连续失败 {_copilot_stuck['count']} 次。最近回执：{res_str[:800]}",
+                                _copilot["active_advisors"], cancel_token)
+                            if str(_rescue).startswith("[NOTE]"):
+                                _rescue_text = str(_rescue).split("]", 1)[1].strip()
+                                if _rescue_text:
+                                    self.messages.append({"role": "system",
+                                                          "content": "【副驾卡壳救场·本轮必读】\n" + _rescue_text})
+                                    emit({"type": "copilot_note", "badge": "🧭 副驾排错转向", "content": _rescue_text})
+                            _copilot_stuck = {"tool": "", "count": 0}
+                    elif _copilot_on:
+                        _copilot_stuck = {"tool": "", "count": 0}   # 工具成功即清零，避免跨工具误累积
                 continue
 
             reply_text = self._final_text(msg)
@@ -6442,10 +7880,77 @@ class AgentSession:
             if steer_rescue_count < 1 and self.steer_hints:
                 steer_rescue_count += 1
                 continue
+            # ---- 闸门② 交差前质检（核心纠错点）----
+            # 仅在副驾开启且未达打回上限时挂载；云端不可用/超时安全降级放行，绝不阻塞交差。
+            if _copilot_on and _copilot_reject_count < _copilot["max_rejects_per_task"]:
+                emit({"type": "status", "text": "🧭 智能副驾正在质检草稿与执行回执…"})
+                # 工具执行轨迹摘要：只取工具名+结果前段，控制体积（脱敏由 run_copilot_critic 内 call_cloud_advisor 完成）
+                _trace = "\n".join(
+                    f"- {t.get('tool', '?')}: {str(t.get('result', ''))[:160]}"
+                    for t in tool_logs[-12:]
+                ) or "（本轮未调用工具）"
+                _verdict = run_copilot_critic(
+                    "final_critic", _copilot_goal,
+                    f"工具执行轨迹：\n{_trace}\n\n拟交差回复：\n{reply_text[:2500]}",
+                    _copilot["active_advisors"], cancel_token)
+                if str(_verdict).startswith("[REJECT]"):
+                    _copilot_reject_count += 1
+                    _critique = str(_verdict).split("]", 1)[1].strip()
+                    _cap = _copilot["max_rejects_per_task"]
+                    # 智能防死循环：连续 N 次纠错意见高度重复（阈值来自配置）→ 提前放行交人工，
+                    # 不再回炉重写，避免本地与云端互殴持续烧 Token。
+                    _is_repeat = bool(_copilot_last_critique) and is_repeat_critique(
+                        _critique, _copilot_last_critique, _copilot)
+                    _copilot_repeat_streak = (_copilot_repeat_streak + 1) if _is_repeat else 1
+                    _copilot_last_critique = _critique
+                    _repeat_window = int(_copilot.get("repeat_reject_window") or DEFAULT_REPEAT_REJECT_WINDOW)
+                    _repeat_break = _copilot_repeat_streak >= _repeat_window
+                    _repeat_tag = "（意见重复 %d/%d）" % (_copilot_repeat_streak, _repeat_window) if _is_repeat else ""
+                    # 复用 Mid-Turn Steering 注入通道：system 纠偏消息 + 前端醒目纠错胶囊
+                    emit({"type": "copilot_reject", "text": _critique,
+                          "round": _copilot_reject_count, "cap": _cap,
+                          "repeat": _is_repeat, "streak": _copilot_repeat_streak})
+                    self.display_log.append({
+                        "role": "user",
+                        "text": f"🧭 [副驾纠错拦截 {_copilot_reject_count}/{_cap}]{_repeat_tag} {_critique}",
+                        "is_copilot": True,
+                    })
+                    self.persist()
+                    if _repeat_break:
+                        _copilot_release_reason = "repeat"
+                        emit({"type": "copilot_note", "badge": "🧭 副驾防死循环",
+                              "content": (f"连续 {_copilot_repeat_streak} 次纠错意见高度重复"
+                                          f"（相似度 ≥{_copilot['repeat_similarity_threshold']}），"
+                                          "提前放行交人工拍板，不再继续打回。")})
+                    elif _copilot_reject_count >= _cap:
+                        _copilot_release_reason = "cap"
+                        # 熔断：已达上限仍不合格 → 注入警告批注后放行，交人类拍板，绝不再打回（防互殴死循环）
+                        self.messages.append({"role": "system", "content":
+                            "【副驾质检已达重试上限·最终放行】云端参谋仍不满意，但已连续打回 "
+                            f"{_copilot_reject_count} 次达到上限。请输出你的最终答复，并在末尾附一行"
+                            "「⚠️ 副驾提示：仍有待核验项」简述争议点，交由人类拍板，不要继续自我否定循环。"})
+                    else:
+                        self.messages.append({"role": "system", "content":
+                            "【副驾交差前纠错·最高优先级（必须执行）】\n" + _critique +
+                            "\n\n请严格按上述意见修正后再交差：核对格式/风格是否贴合用户预期，"
+                            "并用真实工具回执证明动作已落地，严禁未核验就声称完成。"})
+                    if not _repeat_break:
+                        continue   # 回到循环顶部继续下一轮推理重写
+                    # 重复意见命中：不 continue，直接带着人工复核警示交差
+                elif str(_verdict).startswith("[PASS]"):
+                    emit({"type": "copilot_note", "badge": "🧭 副驾质检通过", "content": "草稿与回执核检通过，正常交差"})
+                # [SKIP]/网络异常：安全降级，静默放行
+
             # 交错时间线：最终答复回填到最后一轮 content（msg.content 可能被裁空/兜底，以 reply_text 为准）
             if turn_records:
                 turn_records[-1]["content"] = reply_text
             # 推理链统一走 reasoning 字段返回（前端独立折叠展示），不再混入 tool_logs
+            # 熔断/防死循环放行时把副驾警告批注附到最终答复（只附一次，不与前端提示重复叠加）
+            if _copilot_release_reason == "repeat":
+                reply_text += ("\n\n---\n⚠️ **副驾提示**：纠错意见连续重复，已提前放行；"
+                               "仍可能存在待核验项，请人工复核后拍板。")
+            elif _copilot_release_reason == "cap":
+                reply_text += "\n\n---\n⚠️ **副驾提示**：已达打回上限，仍可能存在待核验项，请人工复核后拍板。"
             done_result = {"status": "done", "reply": reply_text, "tool_logs": tool_logs, "deep_mode": self.deep_mode, "fact_candidates": self.last_fact_candidates, "reasoning": reasoning_logs,
                            "sender": dict(LOCAL_SENDER)}   # 本地分身名牌（与云端对称）
             emit({"type": "done", "result": done_result})

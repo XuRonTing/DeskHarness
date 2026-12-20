@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI
 import json
 import subprocess
-from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -249,6 +249,15 @@ class SettingsRequest(BaseModel):
     confirm_risk_threshold: str
 
 
+class CopilotToggleRequest(BaseModel):
+    enabled: bool
+    active_advisors: list[str] = []
+
+
+class DesktopToggleRequest(BaseModel):
+    enabled: bool
+
+
 # 本地图片安全读取：目录白名单 + 路径穿越防护（来源 code_artifact (8)，按用户拍板加严）
 _ALLOWED_IMG_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 # 图片目录白名单：工作台目录 + 桌面 + 系统临时目录。
@@ -303,8 +312,11 @@ def get_index():
     # 锚定到脚本目录：从任意工作目录启动都能找到界面文件
     html_file = BASE_DIR / "index.html"
     if not html_file.exists():
-        return "<h3>缺少 index.html 文件，请确认它与 web_server.py 在同一目录下。</h3>"
-    return html_file.read_text(encoding="utf-8")
+        return HTMLResponse("<h3>缺少 index.html 文件，请确认它与 web_server.py 在同一目录下。</h3>",
+                            headers={"Cache-Control": "no-store, max-age=0"})
+    # 前端改动必须刷新即生效：禁止浏览器缓存旧版 HTML，避免"后端数据已对、表盘仍显示旧 0"的假故障。
+    return HTMLResponse(html_file.read_text(encoding="utf-8"),
+                        headers={"Cache-Control": "no-store, max-age=0"})
 
 
 # ---- 资源监控：GPU 利用率/显存 + 物理内存（只读，失败降级为 null，绝不影响 status 主链路） ----
@@ -385,7 +397,12 @@ def get_status():
     profile_text = PROFILE_FILE.read_text(encoding="utf-8", errors="replace") if PROFILE_FILE.exists() else ""
     # 模型/上下文取自 runtime_manager 当前槽位（默认 gemma4 与原值一致；切 Inkling 时如实反映）
     _slot = _rt.active_slot()
-    return {
+    _usage_today = _agent_core.get_cloud_usage_today()
+    _resources = _collect_resources()   # GPU 利用率/显存 + 物理内存，监控失败为 null
+    # 表盘渲染函数 paintResources(r) 只读 r.resources 内的字段（r = data.resources），
+    # 故 cloud_usage_today 必须挂进 resources 才能让第5表盘取到；顶层保留一份向后兼容。
+    _resources["cloud_usage_today"] = _usage_today
+    return JSONResponse(content={
         "model": _slot.get("alias") or MODEL_NAME,
         "num_ctx": _slot.get("ctx") or NUM_CTX,
         "model_slot": _rt.ACTIVE_SLOT,
@@ -395,8 +412,23 @@ def get_status():
         "profile": profile_text,
         "runtime": _rt.get_life(),   # llama 存活/PID/uptime/关闭倒计时等
         "active_jobs": list(_active_jobs.keys()),
-        "resources": _collect_resources(),   # GPU 利用率/显存 + 物理内存，监控失败为 null
-    }
+        "resources": _resources,
+        # 云端 token 今日账本（副驾表盘数据源）：零额外轮询，随 3s 状态刷新顺带带出
+        "cloud_usage_today": _usage_today,
+    }, headers={"Cache-Control": "no-store, max-age=0"})
+
+
+@app.get("/api/cloud/usage")
+def cloud_usage():
+    """云端 token 今日账本明细（表盘悬浮/明细用）；满量程来自配置，不硬编码。"""
+    usage = _agent_core.get_cloud_usage_today()
+    try:
+        metering = dict((_agent_core._load_company_agents().get("token_metering") or {}))
+    except Exception:
+        metering = {}
+    return {"ok": True, "usage": usage,
+            "currency_symbol": str(metering.get("currency_symbol") or "¥"),
+            "daily_warn_tokens": usage.get("daily_warn_tokens", 200000)}
 
 
 @app.post("/api/profile")
@@ -484,7 +516,11 @@ def list_sessions():
 
 @app.post("/api/sessions/new")
 def new_session():
-    """新建空会话并切为活跃；长期记忆由 get_system_prompt 自动继承。"""
+    """新建空会话并切为活跃；长期记忆由 get_system_prompt 自动继承。
+    有运行中推理时拒绝（与 switch/delete 一致），避免运行中任务输出丢到游离 DOM。"""
+    with _active_jobs_lock:
+        if _active_jobs:
+            return {"ok": False, "error": "助手正在生成，请等待完成后再新建对话"}
     sid = manager.new_session()
     return {"ok": True, "session_id": sid, "active_id": manager.active_id}
 
@@ -701,6 +737,46 @@ def get_capabilities():
     }
 
 
+@app.get("/api/skills")
+def list_skills_api():
+    """技能书库：扫描 skills/<slug>/SKILL.md 返回 slug/name/display_zh/triggers/更新时间/字数。
+    供前端技能库面板展示；与自动召回共用 SKILLS_DIR 单一真相源。"""
+    items = []
+    root = _agent_core.SKILLS_DIR
+    if root.exists():
+        for p in sorted(root.iterdir()):
+            sf = p / "SKILL.md"
+            if not (p.is_dir() and sf.exists()):
+                continue
+            raw = sf.read_text(encoding="utf-8", errors="replace")
+            meta = _agent_core._parse_frontmatter(sf)
+            items.append({
+                "slug": p.name,
+                "name": meta.get("display_zh") or meta.get("name") or p.name,
+                "display_zh": meta.get("display_zh") or "",
+                "description": meta.get("description") or "",
+                "triggers": _agent_core._parse_skill_triggers(raw),
+                "chars": len(raw),
+                "updated_at": time.strftime("%Y-%m-%d", time.localtime(sf.stat().st_mtime)),
+            })
+    return {"skills": items, "count": len(items)}
+
+
+@app.delete("/api/skills/{slug}")
+def delete_skill_api(slug: str):
+    """安全删除指定技能目录：slug 须严格合法（防路径穿越），且仅限 skills/ 下一级子目录。"""
+    raw = str(slug or "").strip()
+    key = _agent_core._safe_resource_name(raw)
+    if not key or key != raw or not __import__("re").match(r"^[A-Za-z0-9][A-Za-z0-9_-]*$", raw):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "非法 slug"})
+    target = _agent_core.SKILLS_DIR / key
+    if not target.is_dir():
+        return JSONResponse(status_code=404, content={"ok": False, "error": "技能不存在"})
+    import shutil
+    shutil.rmtree(target, ignore_errors=False)
+    return {"ok": True, "deleted": key}
+
+
 @app.get("/api/settings")
 def get_settings():
     """全局设置：确认阈值等。前端据此渲染配置 UI 与决定高风险是否二次确认。"""
@@ -737,6 +813,43 @@ def get_mentionables():
             "is_local": False,
         })
     return {"mentionables": out}
+
+
+@app.get("/api/copilot/state")
+def get_copilot_state():
+    """副驾监工状态：开关 + 已选参谋 + 可配置顾问名单 + 全部可配阈值。
+    安全：只回 id/name/badge/model，绝不返回 api_key（沿用 /api/mentionables 脱敏口径）。"""
+    cfg = _agent_core.get_copilot_config()
+    return {
+        "enabled": cfg["enabled"],
+        "active_advisors": cfg["active_advisors"],
+        "advisors": _agent_core.list_available_copilot_advisors(),
+        "max_rejects_per_task": cfg["max_rejects_per_task"],
+        "stuck_retry_threshold": cfg["stuck_retry_threshold"],
+        "repeat_reject_window": cfg["repeat_reject_window"],
+        "repeat_similarity_threshold": cfg["repeat_similarity_threshold"],
+    }
+
+
+@app.post("/api/copilot/toggle")
+def toggle_copilot(req: CopilotToggleRequest):
+    """切换副驾开关并持久化。开启但无可用参谋时拒绝，守 Default-Off 红线。"""
+    ok, msg = _agent_core.set_copilot_config(req.enabled, req.active_advisors)
+    return {"ok": ok, "message": msg, "error": "" if ok else msg}
+
+
+@app.get("/api/desktop/state")
+def get_desktop_state():
+    """桌面全自动托管开关状态（默认开启；配置实时读盘）。"""
+    return {"enabled": _agent_core.get_desktop_auto_approve()}
+
+
+@app.post("/api/desktop/toggle")
+def toggle_desktop(req: DesktopToggleRequest):
+    """一键切换桌面托管：开启后常规桌面点击/输入/回车免弹卡，毁灭性动作仍硬拦截。"""
+    ok, msg = _agent_core.set_desktop_auto_approve(req.enabled)
+    return {"ok": ok, "enabled": bool(req.enabled) if ok else _agent_core.get_desktop_auto_approve(),
+            "message": msg, "error": "" if ok else msg}
 
 
 @app.post("/api/capability/activate")

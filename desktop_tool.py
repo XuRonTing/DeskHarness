@@ -1,6 +1,8 @@
 import time
 import random
 import json
+import ctypes
+import threading
 from pathlib import Path
 import mss
 import pyautogui
@@ -20,6 +22,24 @@ DESKTOP_SCREENSHOT_PATH = Path(".temp_images/desktop_latest.jpg").resolve()
 
 # 缓存最近一次扫描的桌面控件映射：{element_id: {"name": str, "type": str, "rect": (l, t, r, b), "ctrl_obj": ...}}
 _LAST_CONTROLS: dict[int, dict] = {}
+# 最近一次 snapshot 锁定的目标窗口（供审批弹卡后把焦点还给 Chrome/雀魂，防按键打进工作台）
+_LAST_TARGET_WIN = None
+_LAST_TARGET_TITLE = ""
+
+# uiautomation 的 COM 初始化是线程绑定的：FastAPI 线程池里每次调用可能换线程，
+# 不先 CoInitialize 会报 [WinError -2147221008] 尚未调用 CoInitialize，UIA 控件树直接失效。
+_tls = threading.local()
+
+
+def _ensure_com() -> None:
+    """每个执行桌面操控的线程首次进入时初始化 COM，幂等且失败不阻塞。"""
+    if getattr(_tls, "com_ready", False):
+        return
+    try:
+        ctypes.windll.ole32.CoInitialize(None)
+        _tls.com_ready = True
+    except Exception:
+        pass
 
 # ---- Agent S 机制：软件操作经验笔记（Procedural Memory）+ 帧差分缓存 ----
 APP_PLAYBOOKS_PATH = Path("app_playbooks.json").resolve()
@@ -150,7 +170,7 @@ def _capture_and_mark_desktop(target_window_title: str = "", monitor_index: int 
     - mode: 'auto'(默认自动判定) / 'tree_only'(纯树) / 'vision'(看图)
     - reset_diff: True=主动查询（重置帧缓存，不做差分）；False=动作后截屏（做前后差分核验）
     """
-    global _LAST_CONTROLS, _PREV_FRAME_THUMB
+    global _LAST_CONTROLS, _PREV_FRAME_THUMB, _LAST_TARGET_WIN, _LAST_TARGET_TITLE
     DESKTOP_SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     _LAST_CONTROLS = {}
 
@@ -265,6 +285,10 @@ def _capture_and_mark_desktop(target_window_title: str = "", monitor_index: int 
         except Exception:
             pass
 
+    # 记录本轮锁定窗口：审批弹卡抢走焦点后，执行桌面动作前据此把焦点还回去。
+    _LAST_TARGET_WIN = fg_win
+    _LAST_TARGET_TITLE = fg_title
+
     # 4. 帧差分核验（agent_s）+ 模式自动判定（vs）——一次扫描同时产出两份指南要的信息
     if reset_diff:
         _PREV_FRAME_THUMB = None          # 主动查询：不把两次动作间的时间差算成"画面变化"
@@ -318,6 +342,31 @@ def get_desktop_control_desc(element_id: int) -> str:
     return f"<{info['type']}> {info['name']}"
 
 
+def refocus_desktop_target() -> str:
+    """执行桌面动作前把系统焦点切回 snapshot 锁定的目标窗口（Chrome / 雀魂等）。
+    手动审批卡片点击后焦点会落回工作台，若不归还，回车/输入会敲进工作台自己。
+    UIA SetActive + Win32 SetForegroundWindow 双保险，失败静默不阻塞动作。"""
+    _ensure_com()
+    global _LAST_TARGET_WIN
+    if auto is None or _LAST_TARGET_WIN is None:
+        return "无锁定窗口，跳过焦点归还"
+    title = _LAST_TARGET_TITLE or "目标窗口"
+    try:
+        _LAST_TARGET_WIN.SetActive()
+        _LAST_TARGET_WIN.SetFocus()
+    except Exception:
+        pass
+    try:
+        hwnd = int(getattr(_LAST_TARGET_WIN, "NativeWindowHandle", 0) or 0)
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            time.sleep(0.2)
+    except Exception:
+        pass
+    return f"焦点已归还：{title}"
+
+
 def desktop_snapshot(window_title: str = "", monitor_index: int = -1, mode: str = "auto") -> str:
     """
     截取当前 Windows 桌面画面并提取前景窗口（或指定标题窗口）的可交互控件编号清单。
@@ -325,6 +374,7 @@ def desktop_snapshot(window_title: str = "", monitor_index: int = -1, mode: str 
     - monitor_index: 可选，-1=自动跟随目标窗口所在屏幕（默认），0=全景拼接，1/2/3=指定显示器；
     - mode: auto=按标题/控件数自动判定（默认）, tree_only=强制纯树, vision=强制看图。
     """
+    _ensure_com()
     try:
         if window_title and auto is not None:
             root = auto.GetRootControl()
@@ -346,6 +396,7 @@ def desktop_snapshot(window_title: str = "", monitor_index: int = -1, mode: str 
 
 def desktop_click(element_id: int, double_click: bool = False, right_click: bool = False) -> str:
     """模拟真人平滑移动鼠标并点击指定编号 [element_id] 的桌面软件控件"""
+    _ensure_com()
     info = _LAST_CONTROLS.get(int(element_id))
     if not info:
         return f"错误：未找到编号 [{element_id}] 的桌面控件，请先调用 desktop_snapshot 刷新当前桌面编号。"
@@ -371,6 +422,7 @@ def desktop_click(element_id: int, double_click: bool = False, right_click: bool
 
 def desktop_click_xy(x: int, y: int, double_click: bool = False, right_click: bool = False) -> str:
     """在桌面软件中按全局屏幕像素坐标点击（例如 (x, y)），适用于自绘界面与桌面图标。"""
+    _ensure_com()
     try:
         pyautogui.moveTo(int(x), int(y), duration=random.uniform(0.18, 0.38))
         _human_delay(0.08, 0.2)
@@ -392,6 +444,7 @@ def desktop_type(text: str, element_id: int = 0, press_enter: bool = False, clea
     - element_id: 可选，>0 时先点击该编号控件获取焦点；
     - press_enter: 是否在输入后按回车（等同发送/提交，系统会自动弹卡确认）。
     """
+    _ensure_com()
     try:
         if element_id and int(element_id) > 0:
             info = _LAST_CONTROLS.get(int(element_id))
@@ -438,6 +491,7 @@ def desktop_type(text: str, element_id: int = 0, press_enter: bool = False, clea
 
 def desktop_hotkey(keys: list[str]) -> str:
     """在桌面软件中按下组合快捷键（例如 ['ctrl', 's']、['alt', 'tab']、['enter']、['esc']）"""
+    _ensure_com()
     try:
         clean_keys = [str(k).strip().lower() for k in (keys or []) if str(k).strip()]
         if not clean_keys:
@@ -455,6 +509,7 @@ def desktop_hotkey(keys: list[str]) -> str:
 
 def desktop_scroll(clicks: int = -500, x: int = 0, y: int = 0) -> str:
     """在桌面软件中滚动鼠标滚轮（负数向下滚动，正数向上滚动）"""
+    _ensure_com()
     try:
         if x > 0 and y > 0:
             pyautogui.moveTo(int(x), int(y), duration=0.15)

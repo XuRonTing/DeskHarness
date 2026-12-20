@@ -1,44 +1,9 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
+# 云端智囊团密钥配置——含 API Key，严禁入库
+company_agents.json
 
-# 运行时 / 模型二进制（体积大，不入库）
-_runtime/
-_pending_llama_update/
-*.gguf
-*.ggml
-*.bin
-
-# 个人数据 / 会话 / 记忆 / 日志（隐私，永不入库）
-my_profile.md
-agent_profile.md
-ron_os.md
-agent_os.md
-session_state.json
-fact_ledger*.jsonl
-fact_candidates.jsonl
-fact_vectors.json
-.profile_embed_cache.json
-write_log.jsonl
-feedback_log.jsonl
-lessons_learned*.md
-runtime.log
-web_server.log
-@AutomationLog.txt
-_rel.json
-Workspace/
-experts/
-skills/
-
-# 浏览器 / 临时
-.chrome_agent_profile/
-.temp_images/
+# 备份与临时产物
 _backup_latest/
-_publish_tmp/
-
-# 报告类
-*报告_2026-*.md
-个人总结.txt
+*.bak
+*.tmp
+__pycache__/
+*.pyc

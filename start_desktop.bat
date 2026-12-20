@@ -1,4 +1,3 @@
 @echo off
 REM Local AI Workbench - native desktop launcher
-cd /d "%~dp0"
-start "" "pythonw.exe" "desktop_app.py"
+start "" "PYTHON_EXE\pythonw.exe" "E:\11Agent\desktop_app.py"

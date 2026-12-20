@@ -18,6 +18,7 @@ import ctypes
 import threading
 import subprocess
 import urllib.request
+import psutil
 from collections import deque
 from pathlib import Path
 
@@ -318,10 +319,67 @@ def _drain(pipe):
         log("runtime", f"日志读取异常: {type(e).__name__}: {e}")
 
 
+def _stale_llama_pids() -> list[tuple[int, float]]:
+    """找出占用本项目推理端口、但不是本进程托管的 llama-server。
+
+    根因背景（2026-12-18 内存拉爆）：web_server 被强杀/看门狗自杀时不会走 shutdown()，
+    它 spawn 的 llama-server 变成孤儿并继续占住 8085 端口；llama.cpp 的 SO_REUSEADDR
+    允许后来者重复 bind 同一端口，于是每次重启 Web 都多留一个 ~21GiB 的模型进程。
+    判据必须来自「同名 exe + 同端口」，不能靠进程年龄或硬编码阈值——端口冲突说明
+    同一逻辑槽位只能有一个 owner，非本进程 owner 即为残留。
+    """
+    keep = {os.getpid()}
+    p = _proc
+    if p is not None and p.poll() is None:
+        keep.add(p.pid)
+    stale: list[tuple[int, float]] = []
+    try:
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                info = proc.info
+                pid = info.get("pid")
+                if not pid or pid in keep:
+                    continue
+                if (info.get("name") or "").lower() != "llama-server.exe":
+                    continue
+                cmd = " ".join(str(x) for x in (info.get("cmdline") or []))
+                if not (f"--port {LLAMA_PORT}" in cmd or f"--port={LLAMA_PORT}" in cmd):
+                    continue
+                try:
+                    rss = proc.memory_info().rss
+                except Exception:
+                    rss = 0
+                stale.append((pid, float(rss)))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception as e:
+        log("runtime", f"扫描残留 llama 失败: {type(e).__name__}: {e}")
+    return sorted(stale)
+
+
+def _kill_stale_llama_servers() -> None:
+    """启动前清掉残留实例，保证 8085 端口与 16G 显存上只有一个模型 owner。"""
+    for pid, rss in _stale_llama_pids():
+        log("runtime", f"单实例守卫：终止残留 llama-server PID={pid} RSS={rss / 2**30:.1f}GiB")
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except psutil.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except psutil.NoSuchProcess:
+            pass
+        except Exception as e:
+            log("runtime", f"终止残留 llama PID={pid} 失败: {type(e).__name__}: {e}")
+
+
 def start_llama() -> bool:
     """幂等启动：已就绪则不重复拉起。Qwen4 槽位走 Ollama serve，其余走 llama-server。"""
     global _proc
     with _proc_lock:
+        _kill_stale_llama_servers()
         if _proc is not None and _proc.poll() is None:
             log("runtime", "推理服务已在运行，跳过启动")
             return True

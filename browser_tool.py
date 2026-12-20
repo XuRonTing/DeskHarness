@@ -30,6 +30,51 @@ from urllib.parse import urlparse
 USER_DATA_DIR = Path(".chrome_agent_profile").resolve()
 SCREENSHOT_PATH = Path(".temp_images/browser_latest.jpg").resolve()
 
+# ---- CDP 端口独占守卫 ----
+def _find_chrome_exe() -> str:
+    """定位本机 Chrome 可执行文件（优先 Program Files，其次 Program Files(x86)）。"""
+    import os
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if not base:
+            continue
+        p = os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")
+        if os.path.isfile(p):
+            return p
+    return "chrome.exe"
+
+
+CDP_PORT = 9223
+# 统一原则：9223 只能由本 worker 的 Playwright Chrome（USER_DATA_DIR，有登录态）持有。
+# opencli 通过 OPENCLI_CDP_ENDPOINT=http://127.0.0.1:9223 attach 到同一个浏览器。
+# 严禁按进程名强杀 chrome（会杀掉用户主浏览器）；只按 PID 精确清理"别的调试 Chrome"。
+def _clear_stale_cdp_owner(port: int = CDP_PORT) -> None:
+    try:
+        import psutil
+        me = str(USER_DATA_DIR).lower()
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.laddr.port != port or conn.status != psutil.CONN_LISTEN or not conn.pid:
+                continue
+            try:
+                p = psutil.Process(conn.pid)
+                cmd = " ".join(p.cmdline()).lower()
+                if "chrome" not in p.name().lower() and "chrome" not in cmd:
+                    continue
+                if "--remote-debugging-port" not in cmd:
+                    continue
+                if me in cmd:
+                    continue  # 本 worker 自己的实例，保留
+                p.terminate()
+                try:
+                    p.wait(timeout=4)
+                except Exception:
+                    p.kill()
+                print(f"[browser-cdp] 精确清理占用 {port} 的残留调试 Chrome PID={conn.pid}（未触碰用户主浏览器）")
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception as e:
+        print(f"[browser-cdp] 端口守卫跳过：{type(e).__name__}: {e}")
+
+
 # ---- 单线程 worker：所有 Playwright 操作在此线程内执行 ----
 _task_q: queue.Queue = queue.Queue()
 _worker_thread: threading.Thread | None = None
@@ -47,29 +92,52 @@ def _worker_loop():
         nonlocal pw, ctx, page
         if page is not None and not page.is_closed():
             return page
+        # 启动前先清理占用 9223 的残留调试 Chrome（按 PID 精确，绝不按名强杀）
+        _clear_stale_cdp_owner()
         USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
         SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        import subprocess, urllib.request
+        # 关键：Playwright 的 launch_persistent_context 用 --remote-debugging-pipe，
+        # 传 --remote-debugging-port 会被忽略，导致 opencli 永远连不上 9223。
+        # 改为先独立启动带 9223 的 Chrome（同一 profile 保留登录态），再让 Playwright connect_over_cdp。
+        chrome = _find_chrome_exe()
+        cdp_args = [
+            chrome, f"--remote-debugging-port={CDP_PORT}",
+            f"--user-data-dir={USER_DATA_DIR}",
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-blink-features=AutomationControlled",
+            "--no-default-browser-check",
+        ]
+        subprocess.Popen(cdp_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 等 CDP 端口就绪（最多 15s）
+        for _ in range(30):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json/version", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.5)
         if pw is None:
             pw = sync_playwright().start()
-        launch_kwargs = dict(
-            user_data_dir=str(USER_DATA_DIR),
-            headless=False,  # 保持可见窗口，方便随时观察或接管验证码/扫码
-            viewport={"width": 1280, "height": 840},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ],
-            ignore_default_args=["--enable-automation"],
-        )
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{CDP_PORT}")
+        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
         try:
-            ctx = pw.chromium.launch_persistent_context(channel="chrome", **launch_kwargs)
+            ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
         except Exception:
-            ctx = pw.chromium.launch_persistent_context(**launch_kwargs)
-        ctx.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-        )
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            pass
+        # 选当前活动页（browser context 的 pages 顺序不等于视觉顺序），
+        # 避免默认拿 pages[0] 这个空白 newtab 导致后续操作全打到空白页。
+        page = None
+        for pg in ctx.pages:
+            try:
+                if pg.evaluate("() => document.visibilityState") == "visible":
+                    page = pg
+                    break
+            except Exception:
+                continue
+        if page is None:
+            page = ctx.pages[-1] if ctx.pages else ctx.new_page()
         return page
 
     def do(task: str, params: dict):
@@ -88,6 +156,21 @@ def _worker_loop():
             return "已安全关闭浏览器（当前账号登录状态已自动保存）。"
 
         p = ensure_browser()
+        # 标签漂移兜底：任何任务执行前，若当前 page 是空白标签而 ctx 里有内容页，
+        # 自动切回内容页。根因：点话题/链接会开 newtab，worker 的 page 漂过去后
+        # 后续操作全打到空白页（ensure_browser 只检查 page.is_closed，不检查 url）。
+        try:
+            cur = (p.url or "").lower()
+            if cur.startswith("chrome://newtab") or cur.startswith("chrome://new-tab") or cur == "about:blank":
+                for pg in ctx.pages:
+                    u = (pg.url or "").lower()
+                    if (u.startswith("http://") or u.startswith("https://")) and not pg.is_closed():
+                        p = pg
+                        page = pg
+                        pg.bring_to_front()
+                        break
+        except Exception:
+            pass
 
         if task == "get_desc":
             eid = params["element_id"]
@@ -128,26 +211,34 @@ def _worker_loop():
             else:
                 loc.click(timeout=5000)
             _human_delay(1.2, 2.0)
+            # 只在"新开的是真实内容页"时才切过去；chrome://newtab 等空白标签不切，
+            # 否则点小红书话题按钮开新标签后，后续操作全打到空白页上。
             if ctx and len(ctx.pages) > 1:
                 latest = ctx.pages[-1]
-                if latest != p and not latest.is_closed():
+                if (latest != p and not latest.is_closed()
+                        and latest.url.startswith(("http://", "https://"))):
                     page = latest
                     page.bring_to_front()
                     page.wait_for_load_state("domcontentloaded", timeout=15000)
-            return _scan_and_mark_elements(page)
+            return _scan_and_mark_elements(p)
 
         if task == "type":
             eid = params["element_id"]
             text = params["text"]
+            append = bool(params.get("append", False))
             loc = p.locator(f'[data-ai-id="{eid}"]').first
             if loc.count() == 0:
                 return f"错误：未找到编号 [{eid}] 的输入框。"
             loc.scroll_into_view_if_needed(timeout=5000)
             loc.click(timeout=5000)
             _human_delay(0.2, 0.5)
-            p.keyboard.press("Control+A")
-            p.keyboard.press("Backspace")
-            _human_delay(0.1, 0.3)
+            if not append:
+                p.keyboard.press("Control+A")
+                p.keyboard.press("Backspace")
+                _human_delay(0.1, 0.3)
+            else:
+                p.keyboard.press("Control+End")
+                _human_delay(0.1, 0.2)
             for ch in text:
                 p.keyboard.type(ch, delay=random.randint(45, 110))
             if params.get("press_enter"):
@@ -184,6 +275,87 @@ def _worker_loop():
             _human_delay(0.2, 0.4)
             p.keyboard.press(key)
             _human_delay(0.8, 1.5)
+            return _scan_and_mark_elements(p)
+
+        if task == "click_text":
+            # 按可见文本点击元素，绕过编号（小红书底部发布键、原创声明等动态控件）
+            text = params.get("text", "")
+            nth = int(params.get("nth", 0))
+            loc = p.get_by_text(text, exact=False).nth(nth)
+            if loc.count() == 0:
+                return f"错误：未找到文本为 [{text}] 的元素。"
+            loc.scroll_into_view_if_needed(timeout=8000)
+            _human_delay(0.3, 0.6)
+            loc.click(timeout=8000)
+            _human_delay(1.0, 1.8)
+            if ctx and len(ctx.pages) > 1:
+                latest = ctx.pages[-1]
+                if (latest != p and not latest.is_closed()
+                        and latest.url.startswith(("http://", "https://"))):
+                    page = latest
+            return _scan_and_mark_elements(page)
+
+        if task == "tab_list":
+            pages = ctx.pages if ctx else []
+            return "\n".join(
+                f"[{i}] {pg.url} | {pg.title()}" for i, pg in enumerate(pages)
+            ) or "(无标签页)"
+
+        if task == "eval":
+            # 在页面执行 JS 并返回结果（用于精确定位动态控件、读取状态）
+            js = params.get("js", "")
+            result = p.evaluate(js)
+            return result if isinstance(result, str) else str(result)
+
+        if task == "normalize":
+            # 关闭所有空白标签（chrome://newtab / about:blank），把 page 锁定到内容页。
+            # 根因：点话题按钮等会开 newtab，worker 的 page 漂到空白页，后续操作全失效。
+            pages = list(ctx.pages) if ctx else []
+            content = []
+            closed = 0
+            for pg in pages:
+                u = (pg.url or "").lower()
+                if u.startswith("chrome://newtab") or u == "about:blank" or u.startswith("chrome://new-tab"):
+                    try:
+                        pg.close()
+                        closed += 1
+                    except Exception:
+                        pass
+                else:
+                    content.append(pg)
+            if content:
+                page = content[0]
+                try:
+                    page.bring_to_front()
+                except Exception:
+                    pass
+            else:
+                page = ctx.new_page()
+            return f"已关闭 {closed} 个空白标签；保留 {len(content)} 个内容页；当前：{page.url}\n" + _scan_and_mark_elements(page)
+
+        if task == "tab_select":
+            idx = int(params.get("index", 0))
+            pages = ctx.pages if ctx else []
+            if idx >= len(pages):
+                return f"错误：标签序号 {idx} 越界（共 {len(pages)} 个）。"
+            target = pages[idx]
+            page = target
+            target.bring_to_front()
+            _human_delay(0.4, 0.8)
+            return f"已切换到标签 [{idx}]：{target.url}\n" + _scan_and_mark_elements(target)
+
+        if task == "upload":
+            # 用 Playwright 原生 set_input_files 直接给 file input 塞本地文件，
+            # 不经过系统文件选择框，也不需要窗口焦点（小红书话题联想需要真窗口，故走这条）。
+            selector = params.get("selector", "input[type=file]")
+            files = params.get("files") or []
+            if not files:
+                return "错误：未提供要上传的本地文件路径。"
+            loc = p.locator(selector).first
+            if loc.count() == 0:
+                return f"错误：未找到文件上传控件 [{selector}]。"
+            loc.set_input_files([str(f) for f in files], timeout=15000)
+            _human_delay(2.0, 3.5)
             return _scan_and_mark_elements(p)
 
         return f"未知浏览器任务：{task}"
@@ -342,9 +514,10 @@ def browser_click(element_id: int) -> str:
     return _call("click", timeout=60, element_id=element_id)
 
 
-def browser_type(element_id: int, text: str, press_enter: bool = False) -> str:
-    """模拟真人在指定编号的输入框中逐字打字输入"""
-    return _call("type", timeout=180, element_id=element_id, text=text, press_enter=press_enter)
+def browser_type(element_id: int, text: str, press_enter: bool = False, append: bool = False) -> str:
+    """模拟真人在指定编号的输入框中逐字打字输入；append=True 时在末尾追加而非清空重写"""
+    return _call("type", timeout=180, element_id=element_id, text=text,
+                 press_enter=press_enter, append=append)
 
 
 def browser_select(element_id: int, option_text: str) -> str:
@@ -360,6 +533,36 @@ def browser_scroll(direction: str = "down", pixels: int = 600) -> str:
 def browser_press_key(key: str) -> str:
     """模拟按下键盘按键（如 Enter、Escape、Tab、ArrowDown）"""
     return _call("press_key", timeout=60, key=key)
+
+
+def browser_click_text(text: str, nth: int = 0) -> str:
+    """按可见文本点击元素（如"发布笔记"、"原创声明"），nth 用于同名元素择一。"""
+    return _call("click_text", timeout=60, text=text, nth=nth)
+
+
+def browser_eval(js: str) -> str:
+    """在当前页面执行 JavaScript 并返回结果（精确读取/操作动态控件）。"""
+    return _call("eval", timeout=60, js=js)
+
+
+def browser_normalize() -> str:
+    """清理空白标签并把操作焦点锁定到内容页（多标签漂移兜底）。"""
+    return _call("normalize", timeout=60)
+
+
+def browser_tab_list() -> str:
+    """列出当前浏览器所有标签页及序号。"""
+    return _call("tab_list", timeout=30)
+
+
+def browser_tab_select(index: int = 0) -> str:
+    """按序号切换到一个已存在的标签页（序号来自 browser_tab_list）。"""
+    return _call("tab_select", timeout=30, index=index)
+
+
+def browser_upload(selector: str, files: list[str]) -> str:
+    """给页面文件上传控件直接注入本地文件（Playwright set_input_files，不弹系统文件框）。"""
+    return _call("upload", timeout=60, selector=selector, files=files)
 
 
 def browser_close() -> str:

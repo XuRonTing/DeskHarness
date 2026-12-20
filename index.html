@@ -5,6 +5,38 @@
   <title>本地智能工作台 · Gemma4</title>
   <script src="marked.umd.js"></script>
   <script src="highlight.min.js"></script>
+  <script src="mermaid.min.js"></script>
+  <script>
+  // Mermaid 初始化：base 主题 + 宣纸暖色系变量（色值溯源 :root CSS 变量，非拍脑袋）。
+  // startOnLoad=false：由下方 MutationObserver 在 DOM 稳定后按需渲染，避免流式每 token 重绘。
+  if (typeof mermaid !== 'undefined') {
+    try {
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',     // 禁点击/脚本，只出静态 SVG（本地工作台不需要交互跳转）
+        theme: 'base',
+        themeVariables: {
+          fontFamily: 'var(--sans)',
+          primaryColor: '#FBFAF5',   // --paper-2 次级纸面
+          primaryTextColor: '#241F1B', // --ink 浓墨
+          primaryBorderColor: '#2E5A5E', // --jade 黛青
+          lineColor: '#A98954',      // --gold 泥金（连线）
+          secondaryColor: '#E6EFEC', // --jade-soft 黛青浅
+          tertiaryColor: '#F4ECDA',  // --gold-soft 泥金浅
+          background: '#FFFDF8',     // --card 卡面
+          mainBkg: '#FBFAF5',
+          nodeBorder: '#2E5A5E',
+          clusterBkg: '#F7F4EC',     // --paper 宣纸底
+          clusterBorder: '#D8CDBA',  // --line-2 绢边
+          titleColor: '#241F1B',
+          edgeLabelBackground: '#FFFDF8',
+          noteBkgColor: '#F4ECDA',
+          noteBorderColor: '#A98954',
+        },
+      });
+    } catch (e) { console.warn('[mermaid] 初始化失败，流程图将降级为源码显示', e); }
+  }
+  </script>
   <style>
     :root {
       /* 宣纸色系 — 源自 ui-design 精致样张，可追溯 D01/D02/E07，非拍脑袋 */
@@ -202,7 +234,9 @@
       padding: 22px 24px;
       display: flex; flex-direction: column; gap: 18px;
     }
-    .msg-row { display: flex; flex-direction: column; max-width: 82%; min-width: 0; }
+    /* 阅读宽度（2026-12-18 用户拍板）：消息列从 82% 收到约一半，并给宽屏加 720px 舒适上限，
+       避免一行太长累眼；用户/助手消息、思考纸签、时间线卡片都挂在 .msg-row 下，统一收敛。 */
+    .msg-row { display: flex; flex-direction: column; max-width: min(41%, 720px); min-width: 0; }
     .msg-row.user { align-self: flex-end; align-items: flex-end; }
     .msg-row.bot { align-self: flex-start; align-items: flex-start; }
     /* ---- 群聊身份名牌（2026-12-17）：本地黛青 / 云端泥金，左边框一眼分身 ---- */
@@ -1042,6 +1076,105 @@
       background: var(--gold-soft); border: 1px solid var(--gold); color: var(--seal-d);
       font-size: 12px; font-family: var(--sans); line-height: 1.5;
     }
+    /* ---- 📘 技能书自动召回微章（黛青暖绿系，与手动激活能力徽章区分）---- */
+    .auto-skill-badge {
+      display: inline-flex; align-items: center; gap: 6px; margin: 6px 0;
+      /* 时间线是 flex 纵向容器，默认 align-items:stretch 会把 inline-flex 徽章拉成整行。 */
+      align-self: flex-start; max-width: 100%;
+      padding: 4px 11px; border-radius: 4px;
+      background: var(--jade-soft); border: 1px solid var(--jade);
+      color: var(--jade); font-size: 11.5px; font-family: var(--serif); line-height: 1.5;
+      box-shadow: 0 1px 3px rgba(46,90,94,.10);
+    }
+    /* ---- 🧭 智能副驾监工：工具栏开关胶囊 + 多选浮层 + 纠错胶囊 ---- */
+    .btn-copilot.on { border-color: var(--gold); background: var(--gold-soft); color: var(--seal-d); }
+    .btn-desktop-auto.on { border-color: var(--jade); background: var(--jade-soft); color: var(--jade); }
+    .copilot-pop {
+      position: absolute; bottom: calc(100% + 6px); left: 0;
+      width: 340px; max-width: calc(100vw - 40px);
+      background: var(--card); border: 1px solid var(--line-2); border-radius: 3px;
+      box-shadow: 0 6px 22px rgba(36,31,27,.12); padding: 10px 12px; z-index: 61; display: none;
+    }
+    .copilot-pop.open { display: block; }
+    .cp-title { font-family: var(--serif); font-size: 13px; font-weight: 600; color: var(--ink); margin-bottom: 8px; }
+    .cp-row {
+      display: flex; align-items: center; gap: 8px; padding: 6px 4px;
+      font-family: var(--serif); font-size: 12.5px; color: var(--ink); cursor: pointer;
+      border-bottom: 1px solid var(--line);
+    }
+    .cp-row:last-of-type { border-bottom: none; }
+    .cp-row input[type=checkbox] { accent-color: var(--jade); cursor: pointer; }
+    .cp-row .cp-badge { margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--ink-3); }
+    .cp-hint { font-family: var(--serif); font-size: 11px; color: var(--ink-3); line-height: 1.5; margin: 6px 0 8px; }
+    .cp-save {
+      width: 100%; padding: 7px 0; margin-top: 4px; cursor: pointer;
+      font-family: var(--serif); font-size: 12.5px; color: #FCEFE7;
+      background: linear-gradient(180deg,var(--jade),#22494c); border: 1px solid var(--jade); border-radius: 3px;
+    }
+    .cp-save:hover { filter: brightness(1.08); }
+    .copilot-timeline-badge {
+      margin: 8px 0; border-radius: 3px; overflow: hidden;
+      background: var(--card); border: 1px solid var(--line-2);
+      border-left: 4px solid var(--jade);
+      box-shadow: -2px 0 0 var(--gold) inset, 0 1px 4px rgba(36,31,27,.08);
+      font-family: var(--sans); font-size: 12px; color: var(--ink);
+    }
+    .copilot-timeline-badge > summary {
+      padding: 7px 12px; cursor: pointer; color: var(--seal-d); font-weight: 600;
+      background: linear-gradient(90deg, var(--jade-soft), transparent);
+      list-style: none; display: flex; align-items: center; gap: 6px;
+    }
+    .copilot-timeline-badge > summary::-webkit-details-marker { display: none; }
+    .copilot-timeline-badge > summary::before { content: '▸'; transition: transform .15s; }
+    .copilot-timeline-badge[open] > summary::before { transform: rotate(90deg); }
+    .copilot-timeline-badge .cp-body { padding: 8px 12px; line-height: 1.6; color: var(--ink-2); }
+
+    /* ---- 🧭 副驾提示：短接入卡 / 长锦囊折叠卡（分型渲染，不复用 999px 椭圆徽章）---- */
+    /* 短提示：细窄横条，玉绿左标 + 金线，标题与正文分行，杜绝椭圆贴边 */
+    .copilot-note-inline {
+      margin: 7px 0; padding: 7px 12px; border-radius: 3px;
+      background: var(--paper-2); border: 1px solid var(--line-2);
+      border-left: 3px solid var(--jade);
+      font-family: var(--sans); font-size: 12px; line-height: 1.6; color: var(--ink-2);
+    }
+    .copilot-note-inline .cn-label {
+      font-family: var(--serif); font-weight: 600; color: var(--seal-d); letter-spacing: .3px;
+    }
+    .copilot-note-inline .cn-sep { color: var(--gold); padding: 0 5px; }
+    /* 长锦囊：<details> 默认收起，摘要一行，展开后分点清单 */
+    .copilot-note-fold {
+      margin: 7px 0; border-radius: 3px; overflow: hidden;
+      background: var(--card); border: 1px solid var(--line-2);
+      border-left: 3px solid var(--gold);
+      box-shadow: 0 1px 4px rgba(36,31,27,.06);
+      font-family: var(--sans); font-size: 12px; color: var(--ink);
+    }
+    .copilot-note-fold > summary {
+      padding: 7px 12px; cursor: pointer; list-style: none;
+      display: flex; align-items: center; gap: 8px;
+      background: linear-gradient(90deg, var(--gold-soft), transparent);
+      color: var(--seal-d); font-family: var(--serif); font-weight: 600;
+    }
+    .copilot-note-fold > summary::-webkit-details-marker { display: none; }
+    .copilot-note-fold > summary::before { content: '▸'; color: var(--gold); transition: transform .15s; }
+    .copilot-note-fold[open] > summary::before { transform: rotate(90deg); }
+    .copilot-note-fold .cn-count {
+      margin-left: auto; font-family: var(--mono); font-size: 10px; color: var(--ink-3); font-weight: 400;
+    }
+    .copilot-note-fold .cn-list { padding: 6px 12px 10px; }
+    .copilot-note-fold .cn-item {
+      display: flex; gap: 9px; align-items: flex-start; padding: 5px 0;
+      line-height: 1.65; color: var(--ink-2); border-bottom: 1px dashed var(--line);
+    }
+    .copilot-note-fold .cn-item:last-child { border-bottom: none; }
+    .copilot-note-fold .cn-num {
+      flex: none; width: 17px; height: 17px; margin-top: 1px; border-radius: 50%;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--gold-soft); color: var(--seal-d);
+      font-family: var(--mono); font-size: 10px; border: 1px solid var(--gold);
+    }
+    .copilot-note-fold .cn-item p { margin: 0; }
+
     .steer-queue-btn {
       padding: 1px 7px; font-size: 11px; font-family: var(--serif); color: var(--seal-d);
       background: var(--gold-soft); border: 1px solid var(--gold); border-radius: 2px; cursor: pointer;
@@ -1069,6 +1202,20 @@
     /* 收起态在仪表盘顶部放一个"展开"提示（⟨），展开态隐藏 */
     .side-expand-hint { display: none; text-align: center; font-size: 13px; color: var(--ink-3); line-height: 1.4; }
     body.side-collapsed .side-expand-hint { display: block; }
+    /* ---- 收起态已挂载 Skills：仪表盘下方窄条，无挂载时完全留白（保持现状） ---- */
+    .collapsed-skills { display: none; }
+    body.side-collapsed .collapsed-skills:not(:empty) {
+      display: flex; flex-direction: column; align-items: center; gap: 6px;
+      padding: 10px 4px; border-top: 1px solid var(--line); overflow: hidden;
+    }
+    .collapsed-skill {
+      width: 100%; max-width: 100%; box-sizing: border-box;
+      padding: 5px 3px; border: 1px solid var(--line-2); border-radius: 3px;
+      background: var(--jade-soft); color: var(--jade);
+      font-family: var(--serif); font-size: 10px; line-height: 1.35;
+      text-align: center; overflow-wrap: anywhere; word-break: break-all;
+      cursor: default;
+    }
     .side-header {
       min-height: 48px; padding: 0 16px; border-bottom: 1px solid var(--line);
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1123,6 +1270,16 @@
     .res-gauges:has(.gauge:nth-child(4)) .gauge-name { font-size: 9px; overflow: visible; white-space: nowrap; }
     .res-gauges:has(.gauge:nth-child(4)) .gauge-val { font-size: 11px; font-weight: 700; overflow: visible; white-space: nowrap; }
     .res-gauges:has(.gauge:nth-child(4)) .gauge-sub { font-size: 8.5px; overflow: visible; white-space: nowrap; }
+    /* 5 联表盘（新增云端 token）：横排再收窄一档，避免溢出侧栏；收起态竖排不受影响 */
+    .res-gauges:has(.gauge:nth-child(5)) .gauge-dial { width: 50px; height: 25px; border-radius: 25px 25px 0 0; }
+    .res-gauges:has(.gauge:nth-child(5)) .gauge-dial::after { inset: 6px 6px 0 6px; border-radius: 38px 38px 0 0; }
+    .res-gauges:has(.gauge:nth-child(5)) .gauge-needle { height: 20px; }
+    .res-gauges:has(.gauge:nth-child(5)) .gauge-val { font-size: 10px; }
+    .res-gauges:has(.gauge:nth-child(5)) .gauge-sub { font-size: 8px; }
+    /* 副驾 token 表盘：暖金主题，与本地资源表盘区分； needle 用金色 */
+    .gauge.copilot-token .gauge-needle { background: var(--gold); }
+    .gauge.copilot-token .gauge-needle::after { background: var(--gold); }
+    .gauge.copilot-token .gauge-val { color: var(--seal-d); }
     .res-meta { font-size: 10px; color: var(--ink-3); padding-top: 3px; }
 
     .side-tabs { display: flex; border-bottom: 1px solid var(--line-2); background: var(--paper-2); }
@@ -1415,6 +1572,21 @@
     }
     #toast.show { opacity: 1; }
 
+    /* ---- 桌面动作前 3 秒倒计时：防止点「允许」后手抖/鼠标甩到左上角触发急停 ---- */
+    #desktopCountdown {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%) scale(.96);
+      display: none; align-items: center; gap: 16px; padding: 18px 26px;
+      background: var(--ink); color: var(--card); border-radius: 6px; z-index: 120;
+      box-shadow: 0 12px 40px rgba(0,0,0,.35); font-family: var(--serif); pointer-events: none;
+    }
+    #desktopCountdown.show { display: flex; animation: cdPop .25s ease forwards; }
+    #desktopCountdown .cd-num {
+      font-size: 46px; font-weight: 700; line-height: 1; color: var(--gold);
+      min-width: 54px; text-align: center;
+    }
+    #desktopCountdown .cd-text { font-size: 14px; line-height: 1.7; }
+    @keyframes cdPop { to { transform: translate(-50%, -50%) scale(1); } }
+
     /* ---- 读图缩略图条 + 全屏灯箱（实时读图预览）---- */
     .reading-thumbs { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px 0; }
     .reading-thumb-card {
@@ -1482,6 +1654,54 @@
     }
     .selection-quote-btn:hover { background: rgba(255, 255, 255, 0.14); }
     .selection-quote-divider { width: 1px; height: 14px; background: rgba(255, 255, 255, 0.18); }
+
+  /* ================= Mermaid 流程图卡片 ================= */
+  .mermaid-holder {
+    margin: 10px 0; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--paper-2); overflow: hidden;
+  }
+  .mermaid-loading { padding: 18px; text-align: center; color: var(--ink-3); font-size: 13px; }
+  .mermaid-toolbar {
+    display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap;
+    padding: 6px 8px; background: var(--gold-soft); border-bottom: 1px solid var(--line);
+  }
+  .mermaid-tool {
+    font: 500 11px/1 var(--sans); color: var(--jade); background: var(--card);
+    border: 1px solid var(--line-2); border-radius: 5px; padding: 5px 8px; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .mermaid-tool:hover { background: var(--jade); color: #FFFDF8; }
+  .mermaid-svg { padding: 12px; text-align: center; overflow-x: auto; }
+  .mermaid-svg svg { max-width: 100%; height: auto; }
+  .mermaid-fallback-tip {
+    padding: 8px 10px; background: var(--seal-soft); color: var(--seal);
+    font-size: 12px; border-bottom: 1px solid var(--line);
+  }
+  .mermaid-src {
+    margin: 0; padding: 10px 12px; font: 12px/1.6 var(--mono); color: var(--ink-2);
+    white-space: pre-wrap; word-break: break-all; background: var(--card);
+  }
+  .mermaid-zoom-overlay {
+    position: fixed; inset: 0; z-index: 99999; background: rgba(36, 31, 27, .82);
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .mermaid-zoom-panel {
+    background: var(--card); border: 1px solid var(--line-2); border-radius: 12px;
+    max-width: 96vw; max-height: 92vh; display: flex; flex-direction: column;
+    box-shadow: 0 12px 48px rgba(0,0,0,.35);
+  }
+  .mermaid-zoom-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; border-bottom: 1px solid var(--line);
+    font: 600 14px var(--sans); color: var(--ink); background: var(--paper);
+  }
+  .mermaid-zoom-bar button {
+    font: 500 12px var(--sans); color: var(--seal); background: transparent;
+    border: 1px solid var(--line-2); border-radius: 5px; padding: 5px 10px; cursor: pointer;
+  }
+  .mermaid-zoom-bar button:hover { background: var(--seal-soft); }
+  .mermaid-zoom-body { padding: 20px; overflow: auto; text-align: center; }
+  .mermaid-zoom-body svg { max-width: none; width: auto; height: auto; }
   </style>
 </head>
 <body>
@@ -1541,6 +1761,8 @@
         <button class="btn-ghost" onclick="pickFolder()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>选择文件夹</button>
         <button class="btn-ghost" id="thinkBtn" onclick="cycleThink()" title="推理预算：自动按任务复杂度分级 / 强制深推理 / 强制轻量"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 3a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 1 5 3 3 0 0 0 4 3V3z"/><path d="M14.5 3a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-1 5 3 3 0 0 1-4 3V3z"/></svg><span class="btn-label">推理：自动</span></button>
         <button class="btn-ghost" id="showThinkBtn" onclick="toggleShowThink()" title="是否让模型吐出思考过程（原生 thinking）并展示，默认关闭——日常对话更干脆，需要深度思考时点开"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0-3.5 10.9c.6.4.9 1 .9 1.6V17h5.2v-1.5c0-.6.3-1.2.9-1.6A6 6 0 0 0 12 3z"/><line x1="10" y1="20" x2="14" y2="20"/></svg><span class="btn-label">思考过程：关</span></button>
+        <button class="btn-ghost btn-copilot" id="copilotBtn" onclick="toggleCopilotPop()" title="智能副驾监工：开启并勾选云端参谋后，全局在开局定调/交差前质检/连续卡壳三节点自动旁听纠偏（默认关闭，开启才出站）"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 6v6c0 5 3.5 8.5 8 10 4.5-1.5 8-5 8-10V6z"/><path d="m9 12 2 2 4-4"/></svg><span class="btn-label">🧭 智能副驾: 关</span></button>
+        <button class="btn-ghost btn-desktop-auto" id="desktopAutoBtn" onclick="toggleDesktopAuto()" title="桌面全自动托管：开启后常规桌面点击、输入文本、回车一律免弹窗直接执行；仅关机/格式化/删系统文件等毁灭性操作强制拦截。执行前会自动把焦点还给目标窗口。"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg><span class="btn-label">🖱️ 桌面托管: 关</span></button>
       </div>
       <!-- 独立引用芯片：划词引用不再塞 textarea，暂存于此，发送时拼到问题前 -->
       <div class="quoted-chip-bar" id="quotedChipBar">
@@ -1550,6 +1772,7 @@
       </div>
       <div class="input-row">
         <div class="mention-pop" id="mentionPop"></div>
+        <div class="copilot-pop" id="copilotPop"></div>
         <textarea id="msgInput" placeholder="输入指令...（@ 点名顾问，Enter 发送，Shift + Enter 换行，支持 Ctrl + V 粘贴截图）"></textarea>
         <div class="send-actions">
           <button class="btn-steer" id="steerBtn" onclick="sendSteerHint()" title="运行中实时插话（Ctrl+Enter）：把输入框里的指引立刻注入下一轮思考，不打断当前生成"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8z"/></svg>⚡ 立即插话</button>
@@ -1592,8 +1815,15 @@
           <div class="gauge-val" id="tpsVal">—</div>
           <div class="gauge-sub" id="tpsSub">token/s</div>
         </div>
+        <div class="gauge copilot-token" id="copilotTokenGauge" title="智能副驾云端 token 今日消耗（副驾巡检 + @点名 + 主动求助）">
+          <div class="gauge-dial"><div class="gauge-needle" id="cloudTokNeedle"></div></div>
+          <div class="gauge-name" id="cloudTokName">副驾tok</div>
+          <div class="gauge-val" id="cloudTokVal">—</div>
+          <div class="gauge-sub" id="cloudTokSub">今日</div>
+        </div>
       </div>
     </div>
+    <div class="collapsed-skills" id="collapsedSkills" title="已挂载技能（收起态）"></div>
     <div class="side-tabs">
       <div class="side-tab active" id="tabCapability" onclick="switchSideTab('capability')">能力</div>
       <div class="side-tab" id="tabLogs" onclick="switchSideTab('logs')">运行日志</div>
@@ -1683,6 +1913,7 @@
   </div>
 
   <div id="toast"></div>
+  <div id="desktopCountdown"><div class="cd-num" id="cdNum">3</div><div class="cd-text">秒后接管屏幕<br>请勿移动鼠标（尤其别甩到左上角）</div></div>
 
 <script>
   // 电源按钮启动中标志：必须在所有可能调用 paintRuntime/refreshStatus 的函数之前声明——
@@ -1723,6 +1954,9 @@
 
   let attachedPaths = [];
   let attachedImages = [];
+  // 粘贴图片走 FileReader 异步读取：用户粘贴后立刻发送时，onload 会晚于 sendMessage 的清空，
+  // 造成"消息发出去了但图片没带上、chip 却残留需手删"。收集待完成读取，发送前统一等待。
+  let _imageReadPromises = [];
   let isBusy = false;
   let runtimeUnlocked = false;   // 就绪门禁单一真相源：由 paintRuntime 按 /api/status 的 runtime.ready 更新
   let stopping = false;          // 当前任务是否已点“停止”（等后端 stopped 事件回来）
@@ -2712,6 +2946,26 @@
     toast._t = setTimeout(() => el.classList.remove('show'), 2200);
   }
 
+  // 桌面动作前倒计时：后端发事件后等待 3 秒再下发键鼠，前端同步显示大号数字。
+  function showDesktopCountdown(seconds) {
+    const box = document.getElementById('desktopCountdown');
+    const num = document.getElementById('cdNum');
+    if (!box || !num) return;
+    let left = Math.max(1, Number(seconds) || 3);
+    num.textContent = String(left);
+    box.classList.add('show');
+    clearInterval(showDesktopCountdown._t);
+    showDesktopCountdown._t = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        clearInterval(showDesktopCountdown._t);
+        box.classList.remove('show');
+      } else {
+        num.textContent = String(left);
+      }
+    }, 1000);
+  }
+
   // ---- 国风确认弹窗：替代浏览器原生 confirm（返回 Promise<boolean>）----
   let _confirmResolve = null;
   function askConfirm(message, options = {}) {
@@ -3238,6 +3492,134 @@
     else restartLLM();   // 2026-12-17：活着时改为重启（原 shutdownLLM 会连 Web 一起关）
   }
 
+  // ================= 🧭 智能副驾监工（Copilot Supervisor · Default-Off）=================
+  // 阈值不在前端硬编码：初始为 null，真值由 /api/copilot/state 从 company_agents.json 下发。
+  let _copilotState = {enabled: false, active_advisors: [], advisors: [],
+                       max_rejects_per_task: null, stuck_retry_threshold: null,
+                       repeat_reject_window: null, repeat_similarity_threshold: null};
+  let _copilotDraft = [];   // 浮层里的临时勾选（保存前不影响真实状态）
+
+  function renderCopilotBtn() {
+    const btn = document.getElementById('copilotBtn');
+    if (!btn) return;
+    const label = btn.querySelector('.btn-label');
+    const on = _copilotState.enabled;
+    btn.classList.toggle('on', on);
+    if (label) {
+      const names = (_copilotState.active_advisors || [])
+        .map(id => (_copilotState.advisors.find(a => a.id === id) || {}).name || id);
+      label.textContent = on
+        ? ('🧭 智能副驾: 开 (' + names.join('、') + ')')
+        : '🧭 智能副驾: 关';
+    }
+  }
+
+  async function loadCopilotState() {
+    try {
+      const res = await fetch('/api/copilot/state');
+      if (!res.ok) return;
+      const d = await res.json();
+      _copilotState = d;
+      _copilotDraft = Array.isArray(d.active_advisors) ? [...d.active_advisors] : [];
+      renderCopilotBtn();
+    } catch (e) { /* 配置拉取失败不阻塞主流程，保持默认关闭 */ }
+  }
+
+  // ================= 🖱️ 桌面全自动托管（默认开启，一键切换）=================
+  let _desktopAuto = false;
+
+  function renderDesktopAutoBtn() {
+    const btn = document.getElementById('desktopAutoBtn');
+    if (!btn) return;
+    btn.classList.toggle('on', _desktopAuto);
+    const label = btn.querySelector('.btn-label');
+    if (label) label.textContent = '🖱️ 桌面托管: ' + (_desktopAuto ? '开' : '关');
+  }
+
+  async function loadDesktopAutoState() {
+    try {
+      const res = await fetch('/api/desktop/state');
+      if (!res.ok) return;
+      const d = await res.json();
+      _desktopAuto = !!d.enabled;
+      renderDesktopAutoBtn();
+    } catch (e) { /* 拉取失败保守显示关，不擅自放行 */ }
+  }
+
+  async function toggleDesktopAuto() {
+    const next = !_desktopAuto;
+    try {
+      const res = await fetch('/api/desktop/toggle', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: next}),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) { toast('桌面托管切换失败：' + (d.error || d.message || '未知错误')); return; }
+      _desktopAuto = !!d.enabled;
+      renderDesktopAutoBtn();
+      toast(_desktopAuto ? '🖱️ 桌面全自动托管已开启' : '🖱️ 桌面托管已关闭，恢复逐条审批');
+    } catch (e) { toast('桌面托管切换失败：' + e.message); }
+  }
+
+  function toggleCopilotPop() {
+    const pop = document.getElementById('copilotPop');
+    if (!pop) return;
+    const willOpen = !pop.classList.contains('open');
+    pop.classList.toggle('open', willOpen);
+    if (!willOpen) return;
+    _copilotDraft = Array.isArray(_copilotState.active_advisors) ? [..._copilotState.active_advisors] : [];
+    renderCopilotPop();
+  }
+
+  function renderCopilotPop() {
+    const pop = document.getElementById('copilotPop');
+    if (!pop) return;
+    const advisors = _copilotState.advisors || [];
+    const rows = advisors.map(a => `
+      <label class="cp-row">
+        <input type="checkbox" value="${a.id}" ${_copilotDraft.includes(a.id) ? 'checked' : ''} onchange="onCopilotDraftChange()">
+        <span>${escapeHtml(a.name || a.id)}</span>
+        <span class="cp-badge">${escapeHtml(a.badge || a.model || '')}</span>
+      </label>`).join('');
+    const emptyHint = advisors.length
+      ? '勾选 1~2 位云端参谋，开启后将在开局/交差/卡壳三处自动旁听纠偏。'
+      : '尚未配置任何已启用的云端顾问，请先在右侧「智囊团」面板填入 API Key 并启用。';
+    // 阈值真源在 company_agents.json，前端只展示 API 下发值；未加载完成时不伪造数字。
+    const thresholdHint = (_copilotState.max_rejects_per_task == null ||
+                           _copilotState.repeat_reject_window == null)
+      ? '阈值加载中…（真源：company_agents.json）'
+      : `打回上限 ${_copilotState.max_rejects_per_task} 次 / 连续失败 ${_copilotState.stuck_retry_threshold} 次触发救场 / 连续 ${_copilotState.repeat_reject_window} 次意见相似≥${_copilotState.repeat_similarity_threshold} 提前放行（可在配置中调整）`;
+    pop.innerHTML = `
+      <div class="cp-title">🧭 智能副驾监工（默认关闭）</div>
+      <div class="cp-hint">${emptyHint}</div>
+      ${rows}
+      <div class="cp-hint">${escapeHtml(thresholdHint)}</div>
+      <button class="cp-save" onclick="saveCopilot()">${_copilotState.enabled ? '保存设置' : '启用副驾监工'}</button>`;
+  }
+
+  function onCopilotDraftChange() {
+    const pop = document.getElementById('copilotPop');
+    if (!pop) return;
+    _copilotDraft = [...pop.querySelectorAll('input[type=checkbox]:checked')].map(el => el.value);
+  }
+
+  async function saveCopilot() {
+    const enable = !_copilotState.enabled || _copilotDraft.length > 0;
+    try {
+      const res = await fetch('/api/copilot/toggle', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: enable, active_advisors: _copilotDraft}),
+      });
+      const d = await res.json();
+      toast(d.message || (d.ok ? '副驾设置已保存' : '设置失败'));
+      if (d.ok) {
+        await loadCopilotState();
+        const pop = document.getElementById('copilotPop');
+        if (pop) pop.classList.remove('open');
+      }
+    } catch (e) { toast('副驾设置失败：' + e); }
+  }
+
   // ================= 确认阈值配置（2026-12-17）=================
   // 风险序 无<低<中<高<全部；实际风险>=阈值才提示。"全部"=哨兵级→全放行。
   let _confirmThreshold = '中';
@@ -3295,6 +3677,8 @@
 
   // 记住展开的能力卡片，避免加载/卸载重渲染后折叠态丢失
   const openCapKeys = new Set();
+  // 当前手动挂载的 skill id：由能力面板刷新时同步，徽章只认这份列表，不判断临时/常驻状态。
+  let mountedSkillIds = new Set();
   function toggleCapCard(headEl) {
     const card = headEl.closest('.cap-card');
     if (!card) return;
@@ -3306,6 +3690,16 @@
 
   function renderCapabilities(data) {
     const activeKeys = new Set((data.active || []).map(a => a.key));
+    // 唯一挂载真相：对话区徽章与收起态窄条共用这份 skill id 列表。
+    mountedSkillIds = new Set([...activeKeys].filter(k => k.startsWith('skill:')).map(k => k.slice(6)));
+    // 收起态窄条：只列手动已挂载的 skills；无挂载时 innerHTML 留空（保持现状）。
+    const collapsedBox = document.getElementById('collapsedSkills');
+    if (collapsedBox) {
+      collapsedBox.innerHTML = (data.skills || [])
+        .filter(it => mountedSkillIds.has(it.id))
+        .map(it => `<div class="collapsed-skill" title="${escapeHtml(it.name)}">${escapeHtml(it.name)}</div>`)
+        .join('');
+    }
     const budget = data.budget_chars || 0;
     const u = data.usage || {};
     const total = u.total || 0;
@@ -3493,6 +3887,19 @@
       }
     });
     // 代码块语法高亮：提取语言标签 → 交给 hljs 生成 token span（hljs 会转义代码内容）
+    // Mermaid 代码块：替换为占位卡片，交给下方 MutationObserver 在 DOM 稳定后渲染成 SVG。
+    // 流式每 token 都会重跑 renderMarkdown，故此处只做轻量占位，不在此渲染（避免逐 token 重绘）。
+    doc.querySelectorAll('pre > code').forEach(codeEl => {
+      const langClass = [...codeEl.classList].find(c => c.startsWith('language-'));
+      if (langClass && langClass.slice(9).toLowerCase() === 'mermaid') {
+        const src = codeEl.textContent;
+        const holder = doc.createElement('div');
+        holder.className = 'mermaid-holder';
+        holder.setAttribute('data-mermaid-src', src);   // 源码存 data 属性，渲染时读取
+        holder.innerHTML = '<div class="mermaid-loading">◌ 正在绘制流程图…</div>';
+        codeEl.parentElement.replaceWith(holder);
+      }
+    });
     if (typeof hljs !== 'undefined') {
       doc.querySelectorAll('pre > code').forEach(codeEl => {
         const langClass = [...codeEl.classList].find(c => c.startsWith('language-'));
@@ -3511,6 +3918,147 @@
     semanticColorize(doc);   // 语义文案配色（跳过 pre/code/a/script/style）
     return doc.body.innerHTML;
   }
+
+  // ================= Mermaid 流程图渲染器 =================
+  // 设计：sanitizeHtml 把 ```mermaid 转成 .mermaid-holder 占位；此处用 MutationObserver
+  // 监听 DOM 变动，防抖 400ms 后一次性渲染所有未处理的占位。幂等（渲染后打 data-rendered 标记），
+  // 流式期间每 token 重建 DOM 也不会重复绘制；语法错误降级为源码卡片，绝不抛错卡死。
+  let _mermaidRenderTimer = null;
+  let _mermaidSeq = 0;
+
+  function _mermaidFallback(holder, err) {
+    // 优雅降级：显示源码（转义防注入），附一句原因，不阻断对话。
+    const src = holder.getAttribute('data-mermaid-src') || '';
+    holder.classList.add('mermaid-error');
+    holder.innerHTML =
+      '<div class="mermaid-fallback-tip">⚠ 流程图语法有误，已显示源码</div>' +
+      '<pre class="mermaid-src">' + escapeHtml(src) + '</pre>';
+    if (err) console.warn('[mermaid] 渲染失败，降级显示源码:', err);
+  }
+
+  async function renderMermaidHolder(holder) {
+    if (holder.dataset.rendered) return;              // 幂等：避免重复渲染
+    if (typeof mermaid === 'undefined') { _mermaidFallback(holder, 'mermaid 库未加载'); return; }
+    const src = holder.getAttribute('data-mermaid-src') || '';
+    if (!src.trim()) { _mermaidFallback(holder, '空代码块'); return; }
+    holder.dataset.rendered = 'pending';
+    try {
+      const id = 'mermaid-' + (++_mermaidSeq);
+      const { svg } = await mermaid.render(id, src);
+      // 卡片：右上角三个操作按钮 + SVG。按钮用 data 属性携带源码的 base64，避免引号/HTML 注入。
+      const srcB64 = btoa(unescape(encodeURIComponent(src)));   // UTF-8 安全 base64
+      holder.classList.add('mermaid-card');
+      holder.innerHTML =
+        '<div class="mermaid-toolbar">' +
+          '<button class="mermaid-tool" data-act="zoom" title="全屏放大查看">🔍 全屏放大查看</button>' +
+          '<button class="mermaid-tool" data-act="copy" title="复制 mermaid 源码" data-src="' + srcB64 + '">📋 复制代码</button>' +
+          '<button class="mermaid-tool" data-act="export" title="导出为 PNG 图片" data-src="' + srcB64 + '">📥 导出图片</button>' +
+        '</div>' +
+        '<div class="mermaid-svg">' + svg + '</div>';
+      holder.dataset.rendered = 'done';
+    } catch (e) {
+      holder.dataset.rendered = 'error';
+      _mermaidFallback(holder, e);
+    }
+  }
+
+  function scheduleMermaidRender() {
+    clearTimeout(_mermaidRenderTimer);
+    // 防抖：流式每 token 都会重建 DOM，等 400ms 稳定后统一渲染，避免逐 token 重绘闪烁。
+    _mermaidRenderTimer = setTimeout(() => {
+      try {
+        document.querySelectorAll('.mermaid-holder:not([data-rendered="done"]):not([data-rendered="pending"])')
+          .forEach(h => { renderMermaidHolder(h).catch(e => _mermaidFallback(h, e)); });
+      } catch (e) { console.warn('[mermaid] 扫描占位失败', e); }
+    }, 400);
+  }
+
+  // DOM 变动监听：任何 innerHTML 更新（流式/历史恢复/done）后自动触发扫描。
+  try {
+    new MutationObserver(scheduleMermaidRender).observe(document.body, { childList: true, subtree: true });
+  } catch (e) { console.warn('[mermaid] MutationObserver 不可用', e); }
+
+  // 全屏放大：用原生 <dialog>（若可用）否则降级为 fixed 遮罩。
+  function mermaidZoom(svgMarkup) {
+    try {
+      const existing = document.getElementById('mermaidZoomOverlay');
+      if (existing) existing.remove();
+      const overlay = document.createElement('div');
+      overlay.id = 'mermaidZoomOverlay';
+      overlay.className = 'mermaid-zoom-overlay';
+      overlay.innerHTML =
+        '<div class="mermaid-zoom-panel">' +
+          '<div class="mermaid-zoom-bar"><span>流程图全屏查看</span>' +
+          '<button id="mermaidZoomClose" title="关闭 (Esc)">✕ 关闭</button></div>' +
+          '<div class="mermaid-zoom-body">' + svgMarkup + '</div>' +
+        '</div>';
+      document.body.appendChild(overlay);
+      const close = () => overlay.remove();
+      overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+      document.getElementById('mermaidZoomClose').onclick = close;
+      const esc = e => { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', esc); } };
+      document.addEventListener('keydown', esc);
+    } catch (e) { console.warn('[mermaid] 全屏失败', e); }
+  }
+
+  // SVG → PNG 导出：序列化 SVG → Blob → Image → canvas → toBlob 下载。
+  function mermaidExport(svgEl, srcText) {
+    try {
+      const clone = svgEl.cloneNode(true);
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      const xml = new XMLSerializer().serializeToString(clone);
+      const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          const scale = 2;   // 高清 2x
+          canvas.width = (img.width || 800) * scale;
+          canvas.height = (img.height || 600) * scale;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#FFFDF8';   // --card 宣纸白底色，避免透明背景
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(png => {
+            if (!png) { toast('导出失败，请重试'); return; }
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(png);
+            a.download = 'flowchart-' + Date.now() + '.png';
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+          }, 'image/png');
+        } catch (e) { toast('导出图片失败：' + e); }
+        finally { URL.revokeObjectURL(url); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); toast('导出失败：SVG 无法加载'); };
+      img.src = url;
+    } catch (e) { toast('导出图片失败：' + e); }
+  }
+
+  // 操作按钮事件委托：挂在 document 上，卡片重建后仍有效。
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('.mermaid-tool');
+    if (!btn) return;
+    const holder = btn.closest('.mermaid-holder');
+    if (!holder) return;
+    const act = btn.dataset.act;
+    const b64 = btn.getAttribute('data-src') || '';
+    let srcText = '';
+    try { srcText = decodeURIComponent(escape(atob(b64))); } catch (err) { srcText = ''; }
+    if (act === 'copy') {
+      const text = srcText || (holder.getAttribute('data-mermaid-src') || '');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => toast('📋 已复制 mermaid 源码')).catch(() => toast('复制失败，请手动选择源码'));
+      } else { toast('当前环境不支持剪贴板，请手动选中源码复制'); }
+    } else if (act === 'zoom') {
+      const svg = holder.querySelector('.mermaid-svg svg');
+      if (svg) mermaidZoom(svg.outerHTML);
+    } else if (act === 'export') {
+      const svg = holder.querySelector('.mermaid-svg svg');
+      if (svg) mermaidExport(svg, srcText);
+    }
+  });
 
   const MSG_PLACEHOLDER = '输入指令...（Enter 发送，Shift + Enter 换行，支持 Ctrl + V 粘贴截图）';
   function paintRuntime(rt) {
@@ -3611,6 +4159,22 @@
              tps === null ? 0 : tps / fullScale * 100,
              tps === null ? '—' : `${tps.toFixed(1)}`,
              rate && rate.sub ? rate.sub : 'token/s');
+    // 第 5 表盘：智能副驾云端 token 今日消耗。数据源 /api/status.cloud_usage_today（3s 刷新）。
+    // 满量程从后端配置读（daily_warn_tokens），不硬编码；数值用 K 缩写，副标题显示调用次数。
+    const cu = (r && typeof r.cloud_usage_today === 'object' && r.cloud_usage_today) ? r.cloud_usage_today : null;
+    // 数据缺失显示 —，只有后端确实返回 0 才显示 0；避免把"没取到"误报成"没消耗"。
+    const tok = cu && Number.isFinite(Number(cu.total_tokens)) ? Number(cu.total_tokens) : null;
+    const warn = cu && Number.isFinite(Number(cu.daily_warn_tokens)) && Number(cu.daily_warn_tokens) > 0
+                 ? Number(cu.daily_warn_tokens) : null;
+    const tokLabel = tok === null ? '—' : (tok >= 1000 ? `${(tok / 1000).toFixed(1)}K` : `${tok}`);
+    const cp = cu && cu.by_source ? (cu.by_source.copilot || 0) : 0;
+    const srcSub = cu && cu.calls ? `今日·${cu.calls}次` : '今日';
+    setGauge('cloudTokNeedle', 'cloudTokVal', 'cloudTokSub',
+             (tok === null || warn === null) ? 0 : Math.min(100, tok / warn * 100), tokLabel, srcSub);
+    const cg = document.getElementById('copilotTokenGauge');
+    if (cg) cg.title = (tok === null || warn === null)
+      ? '云端 token 今日数据未加载（检查 /api/status）'
+      : `云端 token 今日 ${tok.toLocaleString()}（副驾巡检 ${cp.toLocaleString()}）· 满量程 ${warn.toLocaleString()}`;
     document.getElementById('resTime').textContent = (gpu || r.ram)
       ? new Date().toLocaleTimeString('zh-CN', { hour12: false }) : '采集不可用';
   }
@@ -3628,8 +4192,15 @@
       }
       if (data.backend_url) currentBackendUrl = data.backend_url;   // 错误卡片指向真实后端端口
       paintRuntime(data.runtime);
-      _lastResources = data.resources;   // 供侧栏收起/展开切换时立即重绘标签
-      paintResources(data.resources);
+      // 表盘数据源兜底：历史版本把 cloud_usage_today 只挂在 status 顶层，
+      // 老 paintResources 只读 resources 就会取空显示 0。两处都兼容，且优先取非零值。
+      const viewResources = Object.assign({}, data.resources || {});
+      const resTok = viewResources.cloud_usage_today && Number(viewResources.cloud_usage_today.total_tokens) || 0;
+      const topTok = data.cloud_usage_today && Number(data.cloud_usage_today.total_tokens) || 0;
+      if (topTok > resTok) viewResources.cloud_usage_today = data.cloud_usage_today;
+      if (data.rate && !viewResources.rate) viewResources.rate = data.rate;
+      _lastResources = viewResources;   // 供侧栏收起/展开切换时立即重绘标签
+      paintResources(viewResources);
     } catch (e) {
       runtimeUnlocked = false;   // 服务未连接同样收闸，防止离线时回车把消息打出去
       const badge = document.getElementById('runtimeBadge');
@@ -3754,10 +4325,12 @@
 
   async function newSession() {
     closeSessionMenu();
+    // 忙时即时拦截（后端还有一道权威守卫）：避免运行中任务输出渲染到已清空的 DOM，造成"任务消失"错觉。
+    if (isBusy || stopping) { toast('助手正在生成，请等待完成后再新建对话'); return; }
     try {
       const res = await fetch('/api/sessions/new', { method: 'POST' });
       const data = await res.json();
-      if (!data.ok) { toast('新建会话失败'); return; }
+      if (!data.ok) { toast(data.error || '新建会话失败'); return; }
       _activeSid = data.session_id;
       await loadSessions();
       msgQueue = []; runningJobId = null; renderQueue();   // 新会话队列为空，清空并持久化
@@ -3972,14 +4545,28 @@
       if (item.type.indexOf('image') !== -1) {
         const file = item.getAsFile();
         const reader = new FileReader();
-        reader.onload = (ev) => {
-          attachedImages.push(ev.target.result);
-          renderAttachments();
-        };
+        // 每个读取注册为 Promise，sendMessage 组装 payload 前会 await 全部完成——
+        // 避免"粘贴后秒发"时图片晚到、既没发出去又残留 chip。
+        const p = new Promise((resolve) => {
+          reader.onload = (ev) => {
+            attachedImages.push(ev.target.result);
+            renderAttachments();
+            resolve();
+          };
+          reader.onerror = () => resolve();   // 读失败也放行，不卡住发送
+        });
+        _imageReadPromises.push(p);
         reader.readAsDataURL(file);
       }
     }
   });
+
+  // 等待所有在途图片读取完成，返回后 attachedImages 已是稳定快照。
+  async function _waitForImageReads() {
+    if (!_imageReadPromises.length) return;
+    const pending = _imageReadPromises.splice(0);
+    await Promise.all(pending);
+  }
 
   msgInput.addEventListener('keydown', (e) => {
     // @浮层开启时：↑↓ 选择 / Enter·Tab 确认 / Esc 关闭，不触发发送
@@ -4096,6 +4683,12 @@
       badge.className = 'output-status active';
       badge.textContent = `${meta.text || '正在处理'}`;
       badge.title = '模型正在执行读取/操作动作';
+    } else if (kind === 'tool') {
+      // 工具执行态：tool_start 到达即刷新（慢工具如 analyze_image 可能几十秒无 token，
+      // 徽章若停在"思考中"会让用户以为卡死）。带上工具名与第几轮，状态一眼可见。
+      badge.className = 'output-status active';
+      badge.textContent = `第 ${meta.turn ?? 1} 轮 · 正在执行 ${meta.tool || '工具'}`;
+      badge.title = '模型已调用工具，等待真实回执后继续推理';
     } else if (kind === 'writing') {
       badge.className = 'output-status active';
       badge.textContent = `输出正文 · ${meta.chars ?? 0} 字`;
@@ -4381,6 +4974,17 @@
 
   function appendActionCard(action, toolLogs = [], reasoning = [], hostRow = null, restored = false) {
     const chatBox = document.getElementById('chatBox');
+    // 模式归一（2026-12-18 修复 mode 错配）：模型调用 ask_user_choice 时可能把"业务二选一"
+    // 误填成 mode="confirm"，但 options 其实是真实业务选项（如"我来点击上传图文/使用OpenCLI上传"）。
+    // 旧逻辑只看 mode==='confirm' 就强制画"是/否"，把业务选项全丢了 → 用户无法表达真实意图。
+    // 判据只用 options 内容（不碰后端、不动真高危卡）：仅当 options 恰为标准二元确认词时才当 confirm。
+    // 系统高危硬拦截卡（run_shell/browser_click/desktop）options 恒为 ["是","否"] → 保持原样，安全不受影响。
+    const _BINARY_SET = new Set(['是', '否', '确认', '取消', '允许', '拒绝', 'ok', 'cancel', 'yes', 'no', 'true', 'false']);
+    const _opts = (action.options || []).map(x => String(x).trim());
+    const _isBinaryConfirm = action.mode === 'confirm'
+      && _opts.length > 0
+      && _opts.every(o => _BINARY_SET.has(o.toLowerCase()));
+    const _renderMode = (action.mode === 'confirm' && !_isBinaryConfirm) ? 'single' : action.mode;
     // hostRow：历史恢复时把卡片挂到已渲染好正文/时间线的同一行下方，
     // 避免再建新行导致「正文与卡片割裂」，也避免重复的思考/操作记录（正文行已渲染过）。
     const row = hostRow || document.createElement('div');
@@ -4424,7 +5028,7 @@
       card.appendChild(cmdEl);
     }
 
-    if (action.mode === 'confirm') {
+    if (_isBinaryConfirm) {
       // 2026-12-17 命令作用透明：显示后端确定性生成的「目标与作用」，帮用户判断是否放权。
       // 说明仅作辅助，完整原命令仍在上方 code 块原样展示（防诱导性描述骗授权）。
       if (action.purpose) {
@@ -4498,7 +5102,7 @@
       btns.appendChild(noBtn);
       card.appendChild(btns);
     } else {
-      const inputType = action.mode === 'multiple' ? 'checkbox' : 'radio';
+      const inputType = _renderMode === 'multiple' ? 'checkbox' : 'radio';
       const groupName = 'opt_' + Date.now();
       const CUSTOM_VALUE = '__custom_option__';
       const list = document.createElement('div');
@@ -5140,6 +5744,7 @@
     let badgeThinkSec = -1, badgeTurn = -1, lastBadgeChars = 0, contentStartedBadge = false;
     const toolEvents = [];
     const shownThumbUrls = new Set();  // 同一张图 activity+tool 都会带，去重防重影
+    const shownAutoSkills = new Set(); // 技能召回徽章整条流只展示一次（后端每轮都会 emit）
     // 缩略图注入到全局最终答复气泡之前；每轮工具胶囊自身也带缩略图，靠 shownThumbUrls 去重。
     const injectThumbs = (urls) => {
       const fresh = (urls || []).filter(u => u && !shownThumbUrls.has(u));
@@ -5190,6 +5795,72 @@
         autoScrollChat();
         return;
       }
+      if (ev.type === 'desktop_countdown') {
+        showDesktopCountdown(ev.seconds || 3);
+        return;
+      }
+      if (ev.type === 'auto_skill') {
+        // 唯一规则：手动挂载的技能才显示徽章，未挂载一律不显示。
+        // 后端每轮都会 emit，整条流只展示一次，避免重复；不再区分临时召回/常驻等状态。
+        const slug = String(ev.slug || '');
+        if (!slug || !mountedSkillIds.has(slug) || shownAutoSkills.has(slug)) return;
+        shownAutoSkills.add(slug);
+        const host = cur && cur.block ? cur.block : refs.timeline;
+        if (host) {
+          const badge = document.createElement('div');
+          badge.className = 'auto-skill-badge';
+          badge.textContent = '📘 已加载技能书：' + String(ev.name || slug);
+          badge.title = '该技能已在右侧能力面板挂载，并命中本轮输入。';
+          host.insertBefore(badge, host.firstChild);
+          autoScrollChat();
+        }
+        return;
+      }
+      if (ev.type === 'copilot_note') {
+        // 副驾提示分型渲染：短提示（接入/质检/救场）用精致横条；长锦囊（含编号分点）用默认收起的折叠卡。
+        // 绝不复用 steer-timeline-badge 的 999px 椭圆——长文本会把胶囊撑成贴边扁椭圆。
+        const label = String(ev.badge || '🧭 副驾');
+        const content = String(ev.content || '');
+        const note = document.createElement('div');
+        // 编号分点识别：'1.' '1)' '1、' 或中文数字开头的条目
+        const parts = content.split(/(?=(?:^|[。；;\n])\s*\d+[\.、\)])/)
+          .map(s => s.trim().replace(/^[。；;]\s*/, '').replace(/[。；;]\s*$/, '')).filter(Boolean);
+        const isList = parts.length >= 2;
+        if (isList || content.length > 120) {
+          note.className = 'copilot-note-fold';
+          const items = (isList ? parts : [content]).map((p, i) =>
+            '<div class="cn-item"><span class="cn-num">' + (i + 1) + '</span><p>' + escapeHtml(p.replace(/^\d+[\.、\)]\s*/, '')) + '</p></div>'
+          ).join('');
+          note.innerHTML = '<summary>' + escapeHtml(label) +
+            '<span class="cn-count">' + (isList ? parts.length : 1) + ' 条 · 点击展开</span></summary>' +
+            '<div class="cn-list">' + items + '</div>';
+        } else {
+          note.className = 'copilot-note-inline';
+          note.innerHTML = '<span class="cn-label">' + escapeHtml(label) + '</span>' +
+            (content ? '<span class="cn-sep">·</span>' + escapeHtml(content) : '');
+        }
+        const host = cur && cur.block ? cur.block : refs.timeline;
+        if (host) host.insertBefore(note, host.firstChild);
+        else refs.row.insertBefore(note, refs.bubble);
+        autoScrollChat();
+        return;
+      }
+      if (ev.type === 'copilot_reject') {
+        // 副驾纠错拦截：暖青/琥珀双色左边框的折叠卡，点开看云端参谋的具体打回意见。
+        const card = document.createElement('details');
+        card.className = 'copilot-timeline-badge';
+        const r = ev.round || '?', cap = ev.cap || '?';
+        const repeatTag = ev.repeat ? ' · 意见重复 ' + (ev.streak || '?') + ' 次' : '';
+        card.innerHTML = '<summary>🧭 副驾纠错拦截（第 ' + escapeHtml(String(r)) + '/' + escapeHtml(String(cap)) +
+          ' 次' + escapeHtml(repeatTag) + '）：' + escapeHtml(String(ev.text || '').slice(0, 46)) + (String(ev.text || '').length > 46 ? '…' : '') + '</summary>' +
+          '<div class="cp-body">' + escapeHtml(ev.text || '') + '</div>';
+        const host = cur && cur.block ? cur.block : refs.timeline;
+        if (host) host.insertBefore(card, host.firstChild);
+        else refs.row.insertBefore(card, refs.bubble);
+        toast('🧭 副驾打回重写（' + r + '/' + cap + '）');
+        autoScrollChat();
+        return;
+      }
       if (ev.type === 'turn_start') {
         // 铁律3：切换轮次前清除上一轮残留的打字光标，避免多轮间红色竖线叠加残留。
         clearStreamingCursors(refs.row);
@@ -5233,6 +5904,11 @@
         // 🔍 活动态：读图/读文档/理解上下文等慢阶段，直接显示后端文案
         setOutputStatus(refs.row, 'activity', {text: ev.text || '正在处理...'});
         if (ev.image_urls && ev.image_urls.length) injectThumbs(ev.image_urls);
+      } else if (ev.type === 'tool_start') {
+        // 🛠 工具启动：立即把状态徽章从"思考中/活动"切到"正在执行 X"，
+        // 慢工具（看图/读文档）几十秒不吐 token 时也不会停在旧文案让用户以为卡死。
+        setOutputStatus(refs.row, 'tool', {tool: ev.tool || '工具', turn: currentTurn});
+        badgeThinkSec = -1;   // 下一枚 thinking 首帧强制刷新，不被秒节流挡掉
       } else if (ev.type === 'tool') {
         // 系统噪声（context_compress 等后台维护）不进时间线、不计入工具数，避免无效横条与误判多轮
         if (isSystemNoiseTool(ev.tool || ev.name)) return;
@@ -5240,6 +5916,10 @@
         toolEvents.push(ev);
         if (cur) appendToolCapsule(cur.tools, ev);
         if (ev.image_urls && ev.image_urls.length) injectThumbs(ev.image_urls);
+        // 工具回执到达即把徽章从"正在执行 X"切回思考态——避免工具跑完后停在旧工具名，
+        // 直到下一枚 thinking/content token 才更新（深度思考阶段可能再静默几十秒）。
+        setOutputStatus(refs.row, 'thinking', {turn: currentTurn});
+        badgeThinkSec = -1;   // 强制下一枚 thinking 首帧刷新徽章
       } else if (ev.type === 'done' || ev.type === 'error' || ev.type === 'action_required' || ev.type === 'stopped' || ev.type === 'loop_guard') {
         doneData = ev.result;
         // 实时 tool 事件现已带 args（2026-12-16 修）；此处仍用终态 tool_logs 兜底回填
@@ -5437,7 +6117,7 @@
   }
 
   // 发送消息：一律入队（忙时不丢）。opts.urgent=true 插到队首。
-  function sendMessage(opts) {
+  async function sendMessage(opts) {
     opts = opts || {};
     // 就绪门禁：按钮灰化只挡点击，回车/队列恢复会绕过；这里统一收口。
     // 未就绪时不入队、不清空输入框，用户已打的字不丢，稍候重发即可。
@@ -5456,6 +6136,10 @@
 
     // 用户主动发送（按钮/回车）= 解除"停止"造成的队列暂停，恢复正常自动出队。
     if (autoQueuePaused) { autoQueuePaused = false; renderQueue(); }
+
+    // 关键：等待所有在途粘贴图片读取完成，再组装 payload 与清空 chip。
+    // 否则 FileReader 的 onload 晚于下方清空，导致图片没发出、chip 却残留。
+    await _waitForImageReads();
 
     // 引用芯片：发送时把 > 引用块拼到用户指令前面（输入框本身始终干净）
     const quotePrefix = formatPendingQuote();
@@ -5612,6 +6296,8 @@
   refreshStatus();
   loadCapabilities();                     // 能力为默认标签，首屏即加载（原 profile 默认标签已移除）
   loadSettings();                         // 确认阈值：决定高风险是否二次确认 + 渲染阈值配置 UI
+  loadCopilotState();                     // 智能副驾：Default-Off 状态 + 可用顾问名单 + 开关胶囊
+  loadDesktopAutoState();                 // 桌面全自动托管：默认开启，首屏同步工具栏胶囊
   loadSessions();                         // 多会话：拉取会话列表填充顶栏胶囊
   // 刷新恢复串行：先还原已完成历史，再接回进行中任务（避免两者并发操作 chatBox 导致 DOM 交错）。
   // 整包放 IIFE 不阻塞启动：restoreActiveJob 会 await 到任务跑完（可能几分钟），不能挡骨架屏移除。
